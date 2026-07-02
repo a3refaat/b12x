@@ -105,6 +105,29 @@ def debug_paged_policy_enabled() -> bool:
     return os.environ.get("B12X_DEBUG_PAGED_POLICY") == "1"
 
 
+def dense_decode_split_kv_enabled() -> bool:
+    """Rollout knob for dense (non-block-sparse) decode split-KV.
+
+    ``B12X_DENSE_DECODE_SPLIT_KV=0`` restores unsplit dense decode plans
+    (instant rollback); default is ON. This is a PLAN-level switch: within a
+    captured split plan the chunk count already adapts to runtime
+    cache_seqlens via the chunk-pages LUT (short contexts collapse to a
+    single chunk), so no separate min-context knob is needed. Chunk-size
+    sweeps use the existing ``B12X_PAGED_DECODE_GRAPH_CHUNK_PAGES`` override.
+    """
+    return os.environ.get("B12X_DENSE_DECODE_SPLIT_KV", "1") != "0"
+
+
+def msa_fused_indexer_enabled() -> bool:
+    """Rollout knob for the one-pass fused MSA indexer (Phase 5).
+
+    ``B12X_MSA_FUSED_INDEXER=0`` restores the scheduled scorer + select-tail
+    chain (instant rollback); default is ON. Applies to the paged MSA q2k
+    route (decode and multi-row verify rows share the kernel).
+    """
+    return os.environ.get("B12X_MSA_FUSED_INDEXER", "1") != "0"
+
+
 def emit_resolved_policy(policy: PagedDecodePolicy, *, site: str) -> None:
     if debug_paged_policy_enabled():
         print(

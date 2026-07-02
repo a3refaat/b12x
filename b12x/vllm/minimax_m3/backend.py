@@ -43,7 +43,10 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.utils import get_kv_cache_layout
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
-from b12x.attention.paged.tuning.policy import debug_paged_policy_enabled
+from b12x.attention.paged.tuning.policy import (
+    debug_paged_policy_enabled,
+    dense_decode_split_kv_enabled,
+)
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseMetadata,
     MiniMaxM3SparseMetadataBuilder,
@@ -295,11 +298,13 @@ class B12XAttentionImpl(AttentionImpl):
     def _decode_ctx(self, batch, width, ncb, qdt, kvdt, device):
         # torch.dtype is hashable -- keep raw dtypes in the hot per-call key
         # (str() would burn host time every layer every step).
-        key = (int(batch), int(width), int(ncb), qdt, kvdt)
+        split = dense_decode_split_kv_enabled()
+        key = (int(batch), int(width), int(ncb), qdt, kvdt, split)
         if key not in self._dec:
             if debug_paged_policy_enabled():
                 import sys
-                print(f"# b12x_decode_ctx site=dense.decode key={key}",
+                print(f"# b12x_decode_ctx site=dense.decode key={key} "
+                      f"split_kv={split}",
                       file=sys.stderr, flush=True)
             caps = B12XPagedAttentionScratchCaps(
                 device=device, mode="decode", dtype=qdt, kv_dtype=kvdt,
@@ -318,7 +323,8 @@ class B12XAttentionImpl(AttentionImpl):
             # than required by cache_seqlens" once ncb > width.
             plan.prepare_decode_graph_replay_state(
                 batch=batch, max_page_table_width=width,
-                max_cache_page_count=min(int(ncb), int(width)))
+                max_cache_page_count=min(int(ncb), int(width)),
+                force_split_kv=split)
             scratch = _shared_storage(
                 _DEC_STORE, (batch, width, str(qdt), str(kvdt)), plan, device)
             cu = torch.arange(batch + 1, dtype=torch.int32, device=device)
