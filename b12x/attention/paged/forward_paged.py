@@ -1271,6 +1271,7 @@ def _expand_nvfp4_to_bf16_planes(
         i += Int32(num_threads)
 
 
+@cute.jit
 def _literal_qk_mma_into_sfrag_plane_fp8_raw(
     s_frag: cute.Tensor,
     q_base_addr: Int32,
