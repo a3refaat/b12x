@@ -190,6 +190,7 @@ class B12XIndexerPagedScratchCaps:
     route: str = INDEXER_PAGED_ROUTE_AUTO
     score_mode: str = "nsa"
     num_idx_heads: int = 1
+    kv_quant: str = "none"   # S5: "nvfp4" -> bf16-expand indexer K (single source of truth)
 
     def __post_init__(self) -> None:
         device = torch.device(self.device)
@@ -232,6 +233,10 @@ class B12XIndexerPagedScratchCaps:
         if score_mode not in ("nsa", "msa"):
             raise ValueError(f"indexer paged scratch score_mode must be nsa or msa, got {score_mode!r}")
         object.__setattr__(self, "score_mode", score_mode)
+        kv_quant = str(self.kv_quant).lower()
+        if kv_quant not in ("none", "nvfp4"):
+            raise ValueError(f"indexer paged scratch kv_quant must be none or nvfp4, got {kv_quant!r}")
+        object.__setattr__(self, "kv_quant", kv_quant)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -681,6 +686,7 @@ class B12XIndexerMSAPagedBinding:
     expanded_seqlens: torch.Tensor | None = None
     topk: int | None = None
     num_idx_heads: int | None = None
+    kv_quant: str = "none"
     strict: bool = True
 
 
@@ -1895,6 +1901,7 @@ def build_indexer_msa_paged_binding(
     active_width: torch.Tensor | None = None,
     schedule_metadata: torch.Tensor | None = None,
     topk: int | None = None,
+    kv_quant: str = "none",
 ) -> B12XIndexerMSAPagedBinding:
     if scratch is None:
         raise TypeError("build_indexer_msa_paged_binding requires scratch")
@@ -1961,6 +1968,7 @@ def build_indexer_msa_paged_binding(
         expanded_seqlens=_require_msa_scratch_tensor(scratch, "msa_expanded_seqlens"),
         topk=topk,
         num_idx_heads=num_idx_heads,
+        kv_quant=str(kv_quant),
         strict=True,
     )
 
@@ -2075,6 +2083,7 @@ class B12XIndexerPagedScratchPlan:
             active_width=active_width,
             schedule_metadata=schedule_metadata,
             topk=topk,
+            kv_quant=getattr(self.caps, "kv_quant", "none"),
         )
 
 

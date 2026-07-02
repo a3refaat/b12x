@@ -113,8 +113,10 @@ class B12XPagedAttentionScratchCaps:
     copy_runtime_metadata: bool = True
     msa_block_sparse: bool = False
     msa_union_tile: bool | None = None
+    kv_quant: str = "none"
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "kv_quant", str(self.kv_quant or "none"))
         object.__setattr__(self, "msa_block_sparse", bool(self.msa_block_sparse))
         if self.msa_block_sparse and os.environ.get("B12X_PAGED_MSA") == "0":
             raise RuntimeError("B12X_PAGED_MSA=0 disables MSA block-sparse paged attention")
@@ -320,6 +322,7 @@ class B12XPagedAttentionScratch:
     use_cuda_graph: bool = False
     copy_runtime_metadata: bool = True
     fixed_capacity: bool = True
+    kv_quant: str = "none"
     request_indices: torch.Tensor | None = None
     qo_tile_indices: torch.Tensor | None = None
     kv_tile_indices: torch.Tensor | None = None
@@ -470,6 +473,15 @@ class B12XPagedAttentionScratch:
                 ):
                     self.update_decode_graph_replay_metadata_from_runtime_cache_seqlens()
                     self._decode_graph_metadata_captured_in_graph = True
+                elif self._is_msa_verify_graph_replay_plan():
+                    self._update_msa_verify_graph_replay_metadata_from_runtime()
+                    self._decode_graph_metadata_captured_in_graph = True
+                elif (
+                    self.mode in ("extend", "verify")
+                    and self._prefill_graph_max_q_tiles_per_req is not None
+                ):
+                    self._update_prefill_graph_replay_metadata_from_runtime()
+                    self._decode_graph_metadata_captured_in_graph = True
                 return self
 
             if (
@@ -492,6 +504,53 @@ class B12XPagedAttentionScratch:
                 self._copy_cached_plan_metadata(self._plan_metadata_cache)
                 if not self._decode_graph_metadata_captured_in_graph:
                     self.update_decode_graph_replay_metadata_from_runtime_cache_seqlens()
+                    if torch.cuda.is_current_stream_capturing():
+                        self._decode_graph_metadata_captured_in_graph = True
+                return self
+
+            if (
+                self.use_cuda_graph
+                and self._is_msa_verify_graph_replay_plan()
+                and self._plan is not None
+            ):
+                if int(window_left) != int(self._plan.window_left):
+                    raise ValueError(
+                        "MSA verify graph replay scratch was prepared with "
+                        f"window_left={self._plan.window_left}, got "
+                        f"window_left={int(window_left)}"
+                    )
+                self._bind_runtime_metadata(page_table, cache_seqlens, cu_seqlens_q)
+                if self._plan_metadata_cache is None:
+                    raise RuntimeError(
+                        "graph-mode paged scratch is missing cached plan metadata"
+                    )
+                self._copy_cached_plan_metadata(self._plan_metadata_cache)
+                if not self._decode_graph_metadata_captured_in_graph:
+                    self._update_msa_verify_graph_replay_metadata_from_runtime()
+                    if torch.cuda.is_current_stream_capturing():
+                        self._decode_graph_metadata_captured_in_graph = True
+                return self
+
+            if (
+                self.use_cuda_graph
+                and self.mode in ("extend", "verify")
+                and self._prefill_graph_max_q_tiles_per_req is not None
+                and self._plan is not None
+            ):
+                if int(window_left) != int(self._plan.window_left):
+                    raise ValueError(
+                        "prefill graph replay scratch was prepared with "
+                        f"window_left={self._plan.window_left}, got "
+                        f"window_left={int(window_left)}"
+                    )
+                self._bind_runtime_metadata(page_table, cache_seqlens, cu_seqlens_q)
+                if self._plan_metadata_cache is None:
+                    raise RuntimeError(
+                        "graph-mode paged scratch is missing cached plan metadata"
+                    )
+                self._copy_cached_plan_metadata(self._plan_metadata_cache)
+                if not self._decode_graph_metadata_captured_in_graph:
+                    self._update_prefill_graph_replay_metadata_from_runtime()
                     if torch.cuda.is_current_stream_capturing():
                         self._decode_graph_metadata_captured_in_graph = True
                 return self
@@ -532,6 +591,7 @@ class B12XPagedAttentionScratch:
                 cache_seqlens,
                 cu_seqlens_q,
                 mode=self.mode,
+                kv_quant=self.kv_quant,
                 fixed_split_size=(
                     -1 if fixed_split_size is None else int(fixed_split_size)
                 ),
@@ -923,6 +983,140 @@ class B12XPagedAttentionScratch:
             self.total_num_rows_ptr[0] = int(self._plan.total_q)
         return self
 
+    def _cache_prefill_graph_replay_shape_from_plan(self) -> None:
+        """Re-derive the worst-case grouped (q_tiles x chunks) shape from the
+        cached plan. _copy_cached_plan_metadata clears the shape every bind
+        (it is decode-oriented), so the prefill/verify update self-heals from
+        the plan here -- matching PagedAttentionWorkspace.
+        """
+        if self._plan is None:
+            raise RuntimeError("prefill graph scratch has not been prepared")
+        active = [
+            (qi, ki)
+            for qi, ki, valid in zip(
+                self._plan.qo_tile_indices,
+                self._plan.kv_tile_indices,
+                self._plan.block_valid_mask,
+                strict=False,
+            )
+            if valid
+        ]
+        if not active:
+            raise RuntimeError("prefill graph replay plan contains no active work")
+        max_q_tiles = max(qi for qi, _ in active) + 1
+        max_chunks = max(ki for _, ki in active) + 1
+        max_q_rows = max(
+            1,
+            (
+                int(max_q_tiles) * int(self._plan.cta_tile_q)
+                + int(self._plan.gqa_group_size)
+                - 1
+            )
+            // int(self._plan.gqa_group_size),
+        )
+        self._prefill_graph_max_q_tiles_per_req = int(max_q_tiles)
+        self._prefill_graph_max_chunks_per_q_tile = int(max_chunks)
+        self._prefill_graph_max_q_rows_per_req = int(max_q_rows)
+
+    def _is_msa_verify_graph_replay_plan(self) -> bool:
+        return bool(
+            self.use_cuda_graph
+            and self.mode == "verify"
+            and self._plan is not None
+            and getattr(self._plan, "msa_block_sparse", False)
+            and self._decode_graph_chunk_pages_lut is not None
+        )
+
+    def _update_msa_verify_graph_replay_metadata_from_runtime(self) -> None:
+        """Per-step graph-safe metadata refresh for MSA block-sparse verify.
+
+        Native verify groups q_len rows per request, but MSA's effective KV span
+        is topk-bounded and should be derived from runtime cache_seqlens. This is
+        the verify analogue of update_msa_decode_graph_chunk_metadata: compact
+        work items are [request, qo_tile, kv_chunk], merge_indptr is per q row,
+        and o_indptr remains per request.
+        """
+        if self._plan is None:
+            raise RuntimeError("MSA verify graph scratch has not been prepared")
+        if self.cache_seqlens is None or self.cu_seqlens_q is None:
+            raise RuntimeError("MSA verify graph scratch is missing cache_seqlens/cu_seqlens_q")
+        if self.request_indices is None:
+            raise RuntimeError("MSA verify graph scratch is missing request indices")
+        if self.qo_tile_indices is None or self.kv_tile_indices is None:
+            raise RuntimeError("MSA verify graph scratch is missing tile indices")
+        if self.merge_indptr is None or self.o_indptr is None:
+            raise RuntimeError("MSA verify graph scratch is missing indptr buffers")
+        if self.kv_chunk_size_ptr is None:
+            raise RuntimeError("MSA verify graph scratch is missing kv_chunk_size_ptr")
+        if self.total_num_rows_ptr is None:
+            raise RuntimeError("MSA verify graph scratch is missing total_num_rows_ptr")
+        if self.block_valid_mask is None:
+            raise RuntimeError("MSA verify graph scratch is missing block_valid_mask")
+        if self.kv_window_start_tokens is None:
+            raise RuntimeError("MSA verify graph scratch is missing kv_window_start_tokens")
+        batch = int(self._plan.page_table_shape[0])
+        max_q_rows_per_req = max(int(self._plan.total_q) // max(batch, 1), 1)
+        from b12x.attention.paged.graph_replay import update_msa_verify_graph_chunk_metadata
+
+        update_msa_verify_graph_chunk_metadata(
+            cache_seqlens=self.cache_seqlens,
+            cu_seqlens_q=self.cu_seqlens_q,
+            request_indices=self.request_indices,
+            qo_tile_indices=self.qo_tile_indices,
+            kv_tile_indices=self.kv_tile_indices,
+            merge_indptr=self.merge_indptr,
+            o_indptr=self.o_indptr,
+            block_valid_mask=self.block_valid_mask,
+            kv_chunk_size_ptr=self.kv_chunk_size_ptr,
+            kv_window_start_tokens=self.kv_window_start_tokens,
+            total_num_rows_ptr=self.total_num_rows_ptr,
+            kv_chunk_size=int(self._plan.kv_chunk_size),
+            page_size=int(self.page_size),
+            max_q_rows_per_req=max_q_rows_per_req,
+        )
+
+    def _update_prefill_graph_replay_metadata_from_runtime(self) -> None:
+        """Per-step (graph-captured) recompute of the grouped extend/verify work
+        items from runtime cache_seqlens + cu_seqlens_q. Eager port of
+        PagedAttentionWorkspace._update_prefill_graph_replay_metadata_from_runtime.
+        """
+        if self._plan is None:
+            raise RuntimeError("prefill graph scratch has not been prepared")
+        if self.cache_seqlens is None or self.cu_seqlens_q is None:
+            raise RuntimeError(
+                "prefill graph scratch is missing cache_seqlens/cu_seqlens_q"
+            )
+        if (
+            self._prefill_graph_max_q_tiles_per_req is None
+            or self._prefill_graph_max_chunks_per_q_tile is None
+            or self._prefill_graph_max_q_rows_per_req is None
+        ):
+            self._cache_prefill_graph_replay_shape_from_plan()
+        from b12x.attention.paged.graph_replay import update_prefill_graph_chunk_metadata
+
+        update_prefill_graph_chunk_metadata(
+            cache_seqlens=self.cache_seqlens,
+            cu_seqlens_q=self.cu_seqlens_q,
+            request_indices=self.request_indices,
+            qo_tile_indices=self.qo_tile_indices,
+            kv_tile_indices=self.kv_tile_indices,
+            merge_indptr=self.merge_indptr,
+            o_indptr=self.o_indptr,
+            block_valid_mask=self.block_valid_mask,
+            kv_chunk_size_ptr=self.kv_chunk_size_ptr,
+            kv_window_start_tokens=self.kv_window_start_tokens,
+            total_num_rows_ptr=self.total_num_rows_ptr,
+            batch=int(self._plan.page_table_shape[0]),
+            max_q_tiles_per_req=int(self._prefill_graph_max_q_tiles_per_req),
+            max_chunks_per_q_tile=int(self._prefill_graph_max_chunks_per_q_tile),
+            max_q_rows_per_req=int(self._prefill_graph_max_q_rows_per_req),
+            cta_tile_q=int(self._plan.cta_tile_q),
+            gqa_group_size=int(self._plan.gqa_group_size),
+            page_size=int(self.page_size),
+            split_kv=bool(self._plan.split_kv),
+            window_left=int(self._plan.window_left),
+        )
+
     def _validate_static_shapes(
         self,
         q: torch.Tensor,
@@ -957,9 +1151,18 @@ class B12XPagedAttentionScratch:
             or int(v_cache.shape[2]) != self.num_kv_heads
         ):
             raise ValueError("kv head count does not match the scratch contract")
-        if int(k_cache.shape[3]) != self.head_dim_qk:
+        exp_k = self.head_dim_qk
+        exp_v = self.head_dim_vo
+        if self.kv_quant == "nvfp4":
+            # vLLM-native packed layout: e2m1 (head_dim/2) + e4m3 per-16 block
+            # scale (head_dim/16) = head_dim*9/16 B/head, NO padding (72 for 128).
+            # The decode cp.async.bulk reads a 16B-rounded superset, so the head
+            # stride does not need to be 16B-aligned.
+            exp_k = self.head_dim_qk // 2 + self.head_dim_qk // 16
+            exp_v = self.head_dim_vo // 2 + self.head_dim_vo // 16
+        if int(k_cache.shape[3]) != exp_k:
             raise ValueError("k_cache head_dim does not match the scratch contract")
-        if int(v_cache.shape[3]) != self.head_dim_vo:
+        if int(v_cache.shape[3]) != exp_v:
             raise ValueError("v_cache head_dim does not match the scratch contract")
 
     def _validate_q2k_indices_reference(
@@ -1153,6 +1356,9 @@ def _materialize_paged_attention_scratch(
     decode_graph_chunk_pages_lut: torch.Tensor | None,
     decode_graph_max_chunks_per_req: int | None,
     use_regular_decode_graph_replay: bool,
+    prefill_graph_max_q_tiles_per_req: int | None = None,
+    prefill_graph_max_chunks_per_q_tile: int | None = None,
+    prefill_graph_max_q_rows_per_req: int | None = None,
 ) -> B12XPagedAttentionScratch:
     request_indices, _ = materialize_scratch_view(
         scratch_storage,
@@ -1283,6 +1489,7 @@ def _materialize_paged_attention_scratch(
         device=caps.device,
         dtype=caps.dtype,
         kv_dtype=caps.kv_dtype,
+        kv_quant=caps.kv_quant,
         mode=caps.mode,
         num_q_heads=caps.num_q_heads,
         num_kv_heads=caps.num_kv_heads,
@@ -1327,6 +1534,9 @@ def _materialize_paged_attention_scratch(
         _decode_graph_chunk_pages_lut=decode_graph_chunk_pages_lut,
         _decode_graph_max_chunks_per_req=decode_graph_max_chunks_per_req,
         _use_regular_decode_graph_replay=use_regular_decode_graph_replay,
+        _prefill_graph_max_q_tiles_per_req=prefill_graph_max_q_tiles_per_req,
+        _prefill_graph_max_chunks_per_q_tile=prefill_graph_max_chunks_per_q_tile,
+        _prefill_graph_max_q_rows_per_req=prefill_graph_max_q_rows_per_req,
     )
 
 
@@ -1345,6 +1555,9 @@ class B12XPagedAttentionScratchPlan:
     _decode_graph_chunk_pages_lut: torch.Tensor | None = None
     _decode_graph_max_chunks_per_req: int | None = None
     _use_regular_decode_graph_replay: bool = False
+    _prefill_graph_max_q_tiles_per_req: int | None = None
+    _prefill_graph_max_chunks_per_q_tile: int | None = None
+    _prefill_graph_max_q_rows_per_req: int | None = None
     _q2k_indices_data_ptr: int | None = None
 
     def scratch_specs(self) -> tuple[B12XScratchBufferSpec, ...]:
@@ -1443,6 +1656,233 @@ class B12XPagedAttentionScratchPlan:
         del total_q_capacity
         return torch.arange(0, batch + 1, dtype=torch.int32, device=device)
 
+    def prepare_verify_graph_replay_state(
+        self,
+        *,
+        batch: int,
+        q_len: int,
+        max_page_table_width: int,
+        max_cache_page_count: int | None = None,
+        fixed_split_size: int = -1,
+    ) -> "B12XPagedAttentionScratchPlan":
+        """Graph-mode prepare for block-sparse spec-decode VERIFY (q_len>1).
+
+        Mirrors the block-sparse branch of prepare_decode_graph_replay_state but
+        with mode="verify": the worst-case plan groups q_len queries per request
+        (cu_seqlens_q = arange(batch+1)*q_len; page_table/cache_seqlens are per
+        request). Block-sparse KV is bounded by topk, so the plan structure is
+        context-independent -- the cached plan metadata stays valid as
+        cache_seqlens grows, and the capture path (class-1 prepare) refreshes
+        page_table/cache_seqlens WITHOUT a decode chunk-LUT update (that update
+        is gated on mode=="decode"). The kernel selects each qo-tile's own q2k
+        row (msa_q_row_idx = q_start + qo_tile_idx). Validated captured + mutated
+        in tools/nvfp4-kv/msa_verify_test.py.
+        """
+        if not self.caps.use_cuda_graph:
+            raise RuntimeError(
+                "prepare_verify_graph_replay_state is only valid for graph-mode "
+                "paged scratch plans"
+            )
+        if self.caps.mode != "verify":
+            raise RuntimeError(
+                "prepare_verify_graph_replay_state is only valid for verify plans"
+            )
+        if not self.caps.msa_block_sparse:
+            raise RuntimeError(
+                "prepare_verify_graph_replay_state is only valid for MSA "
+                "block-sparse plans (full-attention verify is unsupported)"
+            )
+        if batch <= 0 or q_len < 1:
+            raise ValueError("batch must be positive and q_len >= 1")
+        if max_page_table_width <= 0:
+            raise ValueError("max_page_table_width must be positive")
+        if max_cache_page_count is None:
+            max_cache_page_count = int(max_page_table_width)
+        else:
+            max_cache_page_count = int(max_cache_page_count)
+        if max_cache_page_count <= 0:
+            raise ValueError("max_cache_page_count must be positive")
+        if self.caps.page_size not in (64, 128):
+            raise ValueError("MSA block-sparse verify requires page_size=64 or 128")
+        if self.caps.head_dim_qk != 128 or self.caps.head_dim_vo != 128:
+            raise ValueError("MSA block-sparse verify requires head_dim_qk=head_dim_vo=128")
+        if self.caps.num_q_heads // self.caps.num_kv_heads != 16:
+            raise ValueError("MSA block-sparse verify requires gqa_group_size=16")
+        total_q_capacity = int(batch) * int(q_len)
+        max_page_ids = torch.arange(
+            max_page_table_width, dtype=torch.int32, device=self.caps.device
+        )
+        # page table + cache_seqlens are PER REQUEST (verify groups q_len queries
+        # of a request via cu_seqlens_q; the kernel replicates per qo-tile).
+        max_page_table = (
+            (max_page_ids % self.caps.num_cache_pages)
+            .unsqueeze(0)
+            .expand(batch, -1)
+            .contiguous()
+        )
+        max_cache_seqlens = torch.full(
+            (batch,),
+            int(max_cache_page_count) * self.caps.page_size,
+            dtype=torch.int32,
+            device=self.caps.device,
+        )
+        max_cu_seqlens_q = (
+            torch.arange(0, batch + 1, dtype=torch.int32, device=self.caps.device)
+            * int(q_len)
+        )
+        plan = create_paged_plan(
+            self._plan_q[:total_q_capacity],
+            self._plan_k_cache,
+            self._plan_v_cache,
+            max_page_table,
+            max_cache_seqlens,
+            max_cu_seqlens_q,
+            mode="verify",
+            kv_quant=self.caps.kv_quant,
+            fixed_split_size=int(fixed_split_size),
+            force_split_kv=True,
+            window_left=-1,
+            enable_cuda_graph=True,
+            graph_chunk_policy=False,
+            max_batch_size_if_split=total_q_capacity * 32,
+            msa_block_sparse=True,
+            plan_budget=None,
+        )
+        self._ensure_capacity(plan)
+        self._plan = plan
+        self._plan_metadata_cache = _make_plan_metadata_cache(
+            plan, device=self.caps.device
+        )
+        # dummy LUT: block-sparse KV is bounded so there is no per-step chunk
+        # replay (the class-1 capture path skips the LUT update when mode!=decode).
+        self._decode_graph_chunk_pages_lut = torch.empty(
+            (1,), dtype=torch.int32, device=self.caps.device
+        )
+        self._decode_graph_max_chunks_per_req = max(
+            int(plan.o_indptr[idx + 1] - plan.o_indptr[idx])
+            for idx in range(len(plan.o_indptr) - 1)
+        )
+        self._use_regular_decode_graph_replay = False
+        return self
+
+    def prepare_prefill_graph_replay_state(
+        self,
+        *,
+        batch: int,
+        total_q_capacity: int,
+        max_page_table_width: int,
+        cu_seqlens_q: torch.Tensor,
+        max_cache_page_count: int | None = None,
+        window_left: int = -1,
+    ) -> "B12XPagedAttentionScratchPlan":
+        """Graph-mode prepare for FULL-attention (non-block-sparse) spec-decode
+        VERIFY / extend. Builds a worst-case split-kv plan whose grouped work
+        items (q_len qo-tiles per request sharing the request's KV split,
+        cu_seqlens_q grouped) are recomputed PER REPLAY from runtime
+        cache_seqlens by update_prefill_graph_chunk_metadata -- the per-step
+        adaptive path. Eager port of
+        PagedAttentionWorkspace.prepare_prefill_graph_replay_state (the sglang
+        extend/verify graph-replay machinery).
+        """
+        if not self.caps.use_cuda_graph:
+            raise RuntimeError(
+                "prepare_prefill_graph_replay_state is only valid for graph-mode plans"
+            )
+        if self.caps.mode not in ("extend", "verify"):
+            raise RuntimeError(
+                "prepare_prefill_graph_replay_state is only valid for extend/verify plans"
+            )
+        if self.caps.msa_block_sparse:
+            raise RuntimeError(
+                "MSA block-sparse verify uses prepare_verify_graph_replay_state"
+            )
+        if batch <= 0:
+            raise ValueError("batch must be positive")
+        if total_q_capacity <= 0:
+            raise ValueError("total_q_capacity must be positive")
+        if max_page_table_width <= 0:
+            raise ValueError("max_page_table_width must be positive")
+        if window_left < -1:
+            raise ValueError("window_left must be -1 or a non-negative token count")
+        if tuple(cu_seqlens_q.shape) != (int(batch) + 1,):
+            raise ValueError("cu_seqlens_q shape must match the graph batch")
+        if max_cache_page_count is None:
+            max_cache_page_count = int(max_page_table_width)
+        else:
+            max_cache_page_count = int(max_cache_page_count)
+        if max_cache_page_count <= 0:
+            raise ValueError("max_cache_page_count must be positive")
+        max_cache_seqlens = torch.full(
+            (batch,),
+            int(max_cache_page_count) * self.caps.page_size,
+            dtype=torch.int32,
+            device=self.caps.device,
+        )
+        max_page_ids = torch.arange(
+            max_page_table_width, dtype=torch.int32, device=self.caps.device
+        )
+        max_page_table = (
+            (max_page_ids % self.caps.num_cache_pages)
+            .unsqueeze(0)
+            .expand(batch, -1)
+            .contiguous()
+        )
+        plan = create_paged_plan(
+            self._plan_q[:total_q_capacity],
+            self._plan_k_cache,
+            self._plan_v_cache,
+            max_page_table,
+            max_cache_seqlens,
+            cu_seqlens_q,
+            mode=self.caps.mode,
+            kv_quant=self.caps.kv_quant,
+            force_split_kv=True,
+            window_left=int(window_left),
+            enable_cuda_graph=True,
+            graph_chunk_policy=False,
+            msa_block_sparse=False,
+            plan_budget=None,
+        )
+        self._ensure_capacity(plan)
+        self._plan = plan
+        self._plan_metadata_cache = _make_plan_metadata_cache(
+            plan, device=self.caps.device
+        )
+        self._cache_prefill_graph_replay_shape_from_plan(plan)
+        self._decode_graph_chunk_pages_lut = None
+        self._decode_graph_max_chunks_per_req = None
+        self._use_regular_decode_graph_replay = False
+        return self
+
+    def _cache_prefill_graph_replay_shape_from_plan(self, plan: PagedPlan) -> None:
+        active = [
+            (ri, qi, ki)
+            for ri, qi, ki, valid in zip(
+                plan.request_indices,
+                plan.qo_tile_indices,
+                plan.kv_tile_indices,
+                plan.block_valid_mask,
+                strict=False,
+            )
+            if valid
+        ]
+        if not active:
+            raise RuntimeError("prefill graph replay plan contains no active work")
+        max_q_tiles = max(qi for _, qi, _ in active) + 1
+        max_chunks = max(ki for _, _, ki in active) + 1
+        max_q_rows = max(
+            1,
+            (
+                int(max_q_tiles) * int(plan.cta_tile_q)
+                + int(plan.gqa_group_size)
+                - 1
+            )
+            // int(plan.gqa_group_size),
+        )
+        self._prefill_graph_max_q_tiles_per_req = int(max_q_tiles)
+        self._prefill_graph_max_chunks_per_q_tile = int(max_chunks)
+        self._prefill_graph_max_q_rows_per_req = int(max_q_rows)
+
     def prepare_decode_graph_replay_state(
         self,
         *,
@@ -1522,6 +1962,7 @@ class B12XPagedAttentionScratchPlan:
                 max_cache_seqlens,
                 max_cu_seqlens_q,
                 mode="decode",
+                kv_quant=self.caps.kv_quant,
                 fixed_split_size=int(fixed_split_size),
                 force_split_kv=True,
                 window_left=-1,
@@ -1620,6 +2061,7 @@ class B12XPagedAttentionScratchPlan:
             max_cache_seqlens,
             max_cu_seqlens_q,
             mode="decode",
+            kv_quant=self.caps.kv_quant,
             fixed_split_size=-1,
             disable_split_kv=True,
             force_split_kv=False,
@@ -1683,6 +2125,9 @@ class B12XPagedAttentionScratchPlan:
             decode_graph_chunk_pages_lut=self._decode_graph_chunk_pages_lut,
             decode_graph_max_chunks_per_req=self._decode_graph_max_chunks_per_req,
             use_regular_decode_graph_replay=self._use_regular_decode_graph_replay,
+            prefill_graph_max_q_tiles_per_req=self._prefill_graph_max_q_tiles_per_req,
+            prefill_graph_max_chunks_per_q_tile=self._prefill_graph_max_chunks_per_q_tile,
+            prefill_graph_max_q_rows_per_req=self._prefill_graph_max_q_rows_per_req,
         )
         scratch_views._q2k_indices_data_ptr = self._q2k_indices_data_ptr
         binding = build_paged_attention_binding(
@@ -1721,13 +2166,20 @@ def plan_paged_attention_scratch(
         dtype=caps.dtype,
         device=caps.device,
     )
+    k_store_last = caps.head_dim_qk
+    v_store_last = caps.head_dim_vo
+    if caps.kv_quant == "nvfp4":
+        # vLLM-native packed storage: e2m1 (hd/2) + e4m3 scale (hd/16), NO pad
+        # (72 for 128). Decode reads a 16B-rounded superset (no aligned stride).
+        k_store_last = caps.head_dim_qk // 2 + caps.head_dim_qk // 16
+        v_store_last = caps.head_dim_vo // 2 + caps.head_dim_vo // 16
     plan_k_cache = _shape_only_cuda_tensor(
-        (caps.num_cache_pages, caps.page_size, caps.num_kv_heads, caps.head_dim_qk),
+        (caps.num_cache_pages, caps.page_size, caps.num_kv_heads, k_store_last),
         dtype=caps.kv_dtype,
         device=caps.device,
     )
     plan_v_cache = _shape_only_cuda_tensor(
-        (caps.num_cache_pages, caps.page_size, caps.num_kv_heads, caps.head_dim_vo),
+        (caps.num_cache_pages, caps.page_size, caps.num_kv_heads, v_store_last),
         dtype=caps.kv_dtype,
         device=caps.device,
     )

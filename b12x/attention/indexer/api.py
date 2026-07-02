@@ -641,7 +641,14 @@ def paged_decode_logits(
         )
 
     schedule_metadata = None
-    if uses_paged_mqa_schedule(
+    # S5: nvfp4 index-K is supported on the base AND the single-row scheduled
+    # kernel (bf16 expand), but NOT the multi-row scheduled kernel -- so only
+    # skip the schedule (force base) for nvfp4 multi-row decode (q_rows > 1).
+    _paged_nvfp4 = index_k_cache.shape[1] == page_size * (
+        _INDEX_HEAD_DIM // 2 + _INDEX_HEAD_DIM // 16
+    )
+    _skip_schedule = _paged_nvfp4 and valid_q_rows > 1
+    if (not _skip_schedule) and uses_paged_mqa_schedule(
         q_rows=valid_q_rows,
         max_pages=int(metadata.real_page_table.shape[1]),
     ):
@@ -731,6 +738,7 @@ def msa_paged_decode_block_scores(
     page_size: int = 64,
     out: torch.Tensor | None = None,
     binding=None,
+    kv_quant: str | None = None,
 ) -> torch.Tensor:
     """Score MSA decode candidates and max-pool over 128-token KV blocks."""
 
@@ -805,10 +813,16 @@ def msa_paged_decode_block_scores(
         block_scores.copy_(ref[:, :q_rows, :num_blocks])
         return block_scores
 
+    # S5: nvfp4 indexer K runs the bf16-expand scorer, which lives on the
+    # non-scheduled (TOKEN_LOGITS) route -> force the fallback. kv_quant comes
+    # from the explicit kwarg (metadata path) or binding.kv_quant (mod path).
+    _binding_kv_quant = getattr(binding, "kv_quant", "none") if binding is not None else "none"
+    _is_nvfp4 = str(kv_quant if kv_quant is not None else _binding_kv_quant) == "nvfp4"
     max_pages = int(metadata.real_page_table.shape[1])
     use_page_max = (
         os.getenv("B12X_MSA_DECODE_PAGEMAX", "1") != "0"
         and uses_paged_mqa_schedule(q_rows=valid_q_rows, max_pages=max_pages)
+        and not _is_nvfp4
     )
     if use_page_max:
         weights = q_scale[:valid_q_rows].contiguous() * MSA_SM_SCALE

@@ -346,13 +346,21 @@ def _build_forward_kernel(
     msa_block_sparse: bool,
     page_size: int,
     page_tiles_per_entry: int,
+    kv_is_nvfp4: bool = False,
 ) -> PagedForwardKernel:
+    # nvfp4: the SMEM K/V tile (sKPlane) stays bf16 -- it is the EXPAND TARGET
+    # the stock bf16 MMA reads. The uint8 packed cache is recognized via
+    # kv_is_nvfp4 + kv_cache_elem_dtype in the kernel and loaded by a
+    # cp.async.bulk e2m1 gather + scalar e4m3-scale gather + in-SMEM
+    # e2m1xscale->bf16 expand (bf16 traits => dtype_kv_storage == bf16 here).
+    dtype_kv_storage = _torch_to_cutlass_storage_dtype(traits.kv_dtype)
     return PagedForwardKernel(
         _torch_to_cutlass_dtype(traits.q_dtype),
         _torch_to_cutlass_dtype(traits.kv_dtype),
-        _torch_to_cutlass_storage_dtype(traits.kv_dtype),
+        dtype_kv_storage,
         _torch_to_cutlass_dtype(traits.o_dtype),
         traits=traits,
+        kv_is_nvfp4=kv_is_nvfp4,
         gqa_group_size=gqa_group_size,
         split_kv=split_kv,
         single_request_decode_graph=single_request_decode_graph,
@@ -380,6 +388,7 @@ def _build_extend_forward_kernel(
     msa_block_sparse: bool,
     msa_union_tile: bool,
     page_size: int,
+    kv_is_nvfp4: bool = False,
 ) -> object:
     return build_extend_forward_kernel(
         traits,
@@ -390,6 +399,7 @@ def _build_extend_forward_kernel(
         msa_block_sparse=msa_block_sparse,
         msa_union_tile=msa_union_tile,
         page_size=page_size,
+        kv_is_nvfp4=kv_is_nvfp4,
     )
 
 
@@ -622,10 +632,19 @@ def paged_attention_forward(
     )
     page_size = int(plan.page_size)
     page_tiles_per_entry = 1
+    kv_is_nvfp4 = getattr(plan, "kv_quant", "none") == "nvfp4"
     if page_size == 128:
-        if k_cache.dtype not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn) or v_cache.dtype != k_cache.dtype:
+        if kv_is_nvfp4:
+            kv_ok = k_cache.dtype == torch.uint8 and v_cache.dtype == torch.uint8
+        else:
+            kv_ok = (
+                k_cache.dtype in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
+                and v_cache.dtype == k_cache.dtype
+            )
+        if not kv_ok:
             raise ValueError(
-                "page_size=128 paged attention requires matching fp16, bf16, or fp8 e4m3 K/V caches"
+                "page_size=128 paged attention requires matching fp16, bf16, fp8 e4m3, "
+                "or nvfp4 (uint8) K/V caches"
             )
         k_tiles_per_entry = _paged_kv_tiles_per_table_entry(
             k_cache,
@@ -660,6 +679,7 @@ def paged_attention_forward(
             bool(plan.msa_block_sparse),
             bool(getattr(plan, "msa_union_tile", False)),
             page_size,
+            kv_is_nvfp4,
         )
     else:
         single_request_decode_graph = (
@@ -701,6 +721,7 @@ def paged_attention_forward(
             bool(plan.msa_block_sparse),
             page_size,
             page_tiles_per_entry,
+            kv_is_nvfp4,
         )
     forward_output = workspace.tmp_output if plan.split_kv else output
     forward_lse = workspace.tmp_lse if plan.split_kv else workspace.lse
@@ -735,12 +756,12 @@ def paged_attention_forward(
     q_arg = _to_kernel_tensor(q, _torch_to_cutlass_dtype(q.dtype))
     k_cache_arg = (
         _to_kernel_tensor(k_cache.view(torch.uint8), cutlass.Uint8)
-        if k_cache.dtype == torch.float8_e4m3fn
+        if k_cache.dtype in (torch.float8_e4m3fn, torch.uint8)
         else _to_kernel_tensor(k_cache, _torch_to_cutlass_dtype(k_cache.dtype))
     )
     v_cache_arg = (
         _to_kernel_tensor(v_cache.view(torch.uint8), cutlass.Uint8)
-        if v_cache.dtype == torch.float8_e4m3fn
+        if v_cache.dtype in (torch.float8_e4m3fn, torch.uint8)
         else _to_kernel_tensor(v_cache, _torch_to_cutlass_dtype(v_cache.dtype))
     )
     forward_output_arg = _to_kernel_tensor(
