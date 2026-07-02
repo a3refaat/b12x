@@ -70,6 +70,11 @@ import os as _os
 _USE_TRITON_SELECT = _os.getenv("B12X_TRITON_SELECT", "1") != "0"
 _USE_TRITON_CACHE_WRITE = _os.getenv("B12X_TRITON_CACHE_WRITE", "1") != "0"
 _USE_TRITON_QQUANT = _os.getenv("B12X_TRITON_QQUANT", "1") != "0"
+# Phase 5: one-pass fused MSA indexer (score->block-max->topk->q2k in ONE
+# kernel). Env B12X_MSA_FUSED_INDEXER=0 restores the scheduled scorer +
+# select-tail chain. fp8 index-K only until the nvfp4 score stage lands.
+from b12x.attention.paged.tuning.policy import msa_fused_indexer_enabled
+_USE_FUSED_INDEXER = msa_fused_indexer_enabled()
 # Native nvfp4 contiguous MSA scorer for prefill/verify (ZERO dequant->requant):
 # byte-gather e2m1 K + per-16 e4m3 straight from the paged nvfp4 cache and score
 # via the mxf4nvf4 MMA (validated bit-exact + compile-once). Default ON for the
@@ -887,6 +892,15 @@ class MiniMaxM3IndexerB12xImpl(MiniMaxM3IndexerImpl):
                 (batch, width64, tuple(spec.shape), str(spec.dtype)), spec, device)
             # page64 + schedule now live in the shared per-forward metadata
             # (_fwd_meta); only the per-layer scratch + q2k output stay here.
+            # Phase 5 fused-indexer scratch: per-row slab + self-resetting
+            # arrival state (zero-initialized ONCE; the kernel restores it
+            # every launch, so graph replays never need a memset).
+            from b12x.attention.indexer.fused_msa_indexer import (
+                msa_fused_scratch_shapes,
+            )
+            slab_shape, state_shape = msa_fused_scratch_shapes(
+                batch, self.num_index_heads, width64)
+            num_sms = torch.cuda.get_device_properties(device).multi_processor_count
             self._dec[key] = dict(
                 plan=plan,
                 scratch=scratch,
@@ -896,6 +910,9 @@ class MiniMaxM3IndexerB12xImpl(MiniMaxM3IndexerImpl):
                 q2k=torch.full((self.num_index_heads, batch, self.topk), -1,
                                dtype=torch.int32, device=device),
                 select_block=_next_pow2(self._max_blocks),
+                fused_slab=torch.empty(slab_shape, dtype=torch.float32, device=device),
+                fused_state=torch.zeros(state_shape, dtype=torch.int32, device=device),
+                fused_ctas=max(1, min((width64 + 1) // 2, num_sms // max(1, batch))),
             )
         return self._dec[key]
 
@@ -941,14 +958,66 @@ class MiniMaxM3IndexerB12xImpl(MiniMaxM3IndexerImpl):
                 jrange = torch.arange(
                     q_len, device=device, dtype=torch.int32).view(1, q_len)
                 meta["seqlens"].copy_((base + jrange + 1).reshape(q_rows))
-            build_paged_mqa_schedule_metadata(
-                meta["seqlens"], _PACK_PAGE, out=meta["sched"])
-            meta["qpos"].copy_(msa_decode_query_positions(meta["seqlens"]))
+            if not _USE_FUSED_INDEXER:
+                # schedule + qpos metadata only feed the scorer+select chain;
+                # the one-pass fused indexer derives both in-kernel.
+                build_paged_mqa_schedule_metadata(
+                    meta["seqlens"], _PACK_PAGE, out=meta["sched"])
+                meta["qpos"].copy_(msa_decode_query_positions(meta["seqlens"]))
         page64 = meta["page64"]
         seqlens = meta["seqlens"]
         iq = index_query[:nd].view(q_rows, self.num_index_heads, _INDEX_HEAD_DIM)
         # Fused Triton query-quantize (one launch) replaces b12x's ~10-launch
         # PyTorch amax/scale/fp8 chain; bit-exact, graph-captured.
+        if _USE_FUSED_INDEXER:
+            # Phase 5/6 one-pass fused MSA indexer: score -> 128-token block
+            # max -> local force -> top-k -> ascending q2k, ONE kernel.
+            # Contract-exact vs the scorer+select chain for fp8
+            # (tests/test_fused_msa_indexer); nvfp4 scores RAW bf16 q against
+            # the expanded e2m1 pages (no q-quant launch, one fewer kernel and
+            # strictly higher score precision than the old expand fallback).
+            from b12x.attention.indexer.fused_msa_indexer import run_fused_msa_indexer
+            from b12x.attention.indexer.kernel import (
+                _split_index_k_cache_runtime_views,
+            )
+            _is_nv = self._index_kv_quant == "nvfp4"
+            cache = self._cache_pages()
+            views = ctx.get("fused_kviews")
+            if views is None or int(views[0].shape[0]) != int(cache.shape[0]):
+                # live packed-cache views (fp8: u8 [p,64,128] + strided f32
+                # [p,64]; nvfp4: e2m1 [p,64,64] + e4m3 [p,64,8] u8), cached
+                # because the cache tensor is persistent.
+                views = ctx["fused_kviews"] = \
+                    _split_index_k_cache_runtime_views(cache)
+            kq, ks = views
+            weights = ctx.get("fused_w")
+            if weights is None:
+                weights = ctx["fused_w"] = torch.full(
+                    (q_rows, self.num_index_heads), MSA_SM_SCALE,
+                    dtype=torch.float32, device=device)
+            if _is_nv:
+                q_in = iq.view(torch.uint8)          # raw bf16 bytes
+            else:
+                q_fp8, q_scale = (_triton_msa_qquant(iq) if _USE_TRITON_QQUANT
+                                  else quantize_msa_q_fp8(iq))
+                torch.mul(q_scale, MSA_SM_SCALE, out=weights[:q_rows])
+                q_in = q_fp8.view(torch.uint8)
+            return run_fused_msa_indexer(
+                q_bytes=q_in,
+                weights=weights[:q_rows],
+                k_quant_bytes=kq,
+                k_scales=ks,
+                real_page_table=page64[:q_rows],
+                seqlens=seqlens[:q_rows],
+                num_heads=self.num_index_heads,
+                topk=self.topk,
+                out_indices=ctx["q2k"],
+                ctas_per_group=ctx["fused_ctas"],
+                slab=ctx["fused_slab"],
+                state=ctx["fused_state"],
+                state_preinitialized=True,
+                kv_quant=self._index_kv_quant if _is_nv else "none",
+            )
         q_fp8, q_scale = (_triton_msa_qquant(iq) if _USE_TRITON_QQUANT
                           else quantize_msa_q_fp8(iq))
         binding = ctx["plan"].bind_msa(
