@@ -67,7 +67,11 @@ from b12x.attention.indexer.kernel import (
     _reduce_quad_max,
 )
 
-_THREADS = 1024
+# 512 threads => 2 resident CTAs/SM (SM120 1536 thr/SM caps 1024-thread CTAs
+# at ONE resident block): twice the CTA-level parallelism halves each CTA's
+# serial page chain, which dominates this latency-bound loop (Phase 7 tuning:
+# 1024thr/48ctas 74.8us -> 512thr/96ctas measured below @60k fp8).
+_THREADS = 512
 _TOKEN_GROUPS = _PAGE_SIZE // _PAGED_TOKENS_PER_GROUP  # 8: one pass covers the page
 _SCORE_THREADS = _TOKEN_GROUPS * _WARP_THREADS  # 8 warps run the MMA
 _INT32_MAX = 2147483647
@@ -651,7 +655,8 @@ def run_fused_msa_indexer(
     if ctas_per_group is None:
         num_sms = torch.cuda.get_device_properties(dev).multi_processor_count
         # one CTA wave; never slice below one 2-page block per CTA
-        ctas_per_group = max(1, min((max_pages + 1) // 2, num_sms // max(1, rows)))
+        # 2 CTAs per SM at 512 threads: one wave = 2*num_sms CTAs
+        ctas_per_group = max(1, min((max_pages + 1) // 2, (2 * num_sms) // max(1, rows)))
     ctas_per_group = max(1, int(ctas_per_group))
     if out_indices is None:
         out_indices = torch.empty((num_heads, rows, topk), dtype=torch.int32, device=dev)
