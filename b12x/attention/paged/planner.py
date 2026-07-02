@@ -729,6 +729,7 @@ class PagedPlanKey:
     msa_topk: int
     msa_block_tokens: int
     device_index: int
+    kv_quant: str = "none"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -770,6 +771,7 @@ def create_paged_plan(
     window_left: int = -1,
     msa_block_sparse: bool = False,
     msa_union_tile: bool | None = None,
+    kv_quant: str = "none",
 ) -> PagedPlan:
     if q.ndim != 3:
         raise ValueError(f"q must be rank-3 [total_q, q_heads, head_dim], got {tuple(q.shape)}")
@@ -795,7 +797,10 @@ def create_paged_plan(
         raise TypeError(f"unsupported q dtype {q.dtype}")
     if k_cache.dtype != v_cache.dtype:
         raise TypeError("k_cache and v_cache must have matching dtypes")
-    if k_cache.dtype not in (torch.float16, torch.bfloat16, _FP8_KV_DTYPE):
+    if kv_quant == "nvfp4":
+        if k_cache.dtype != torch.uint8:
+            raise TypeError(f"nvfp4 paged kv cache must be uint8 e2m1, got {k_cache.dtype}")
+    elif k_cache.dtype not in (torch.float16, torch.bfloat16, _FP8_KV_DTYPE):
         raise TypeError(f"unsupported kv dtype {k_cache.dtype}")
     if window_left < -1:
         raise ValueError("window_left must be -1 for full attention or a non-negative token count")
@@ -807,6 +812,13 @@ def create_paged_plan(
     num_pages, page_size, num_kv_heads, head_dim_k = [int(dim) for dim in k_cache.shape]
     v_num_pages, v_page_size, v_num_kv_heads, head_dim_vo = [int(dim) for dim in v_cache.shape]
     batch, max_pages_per_request = [int(dim) for dim in page_table.shape]
+    if kv_quant == "nvfp4":
+        # Interleaved nvfp4 layout: stored bytes per (token, head) =
+        # head_dim/2 (e2m1) + head_dim/16 (e4m3 block scale). The K head dim
+        # must equal Q's; recover V's logical head dim from the same packing
+        # ratio (k and v share the layout).
+        head_dim_vo = head_dim_vo * head_dim_qk // head_dim_k
+        head_dim_k = head_dim_qk
 
     if num_pages != v_num_pages or page_size != v_page_size or num_kv_heads != v_num_kv_heads:
         raise ValueError("k_cache and v_cache structural shapes must match except head_dim")
@@ -842,15 +854,22 @@ def create_paged_plan(
     if msa_union_tile and not (msa_block_sparse and mode == "extend"):
         raise ValueError("MSA union-tile prefill requires an MSA extend plan")
     if msa_block_sparse:
-        if mode not in ("decode", "extend"):
-            raise ValueError("MSA block-sparse paged attention currently supports decode and extend plans only")
+        if mode not in ("decode", "extend", "verify"):
+            raise ValueError("MSA block-sparse paged attention currently supports decode, extend, and verify plans only")
+        # verify: cta_tile_q == group_size so each qo-tile is one query; the
+        # kernel selects KV blocks from that query's own q2k row
+        # (msa_q_row_idx = q_start + qo_tile_idx). Validated bit-exact vs ref
+        # in tools/nvfp4-kv/msa_verify_test.py.
         if page_size not in (64, 128):
             raise ValueError("MSA block-sparse paged attention requires page_size=64 or page_size=128")
         if head_dim_qk != 128 or head_dim_vo != 128:
             raise ValueError("MSA block-sparse paged attention requires head_dim_qk=head_dim_vo=128")
-        if k_cache.dtype not in (torch.bfloat16, _FP8_KV_DTYPE):
+        if not (kv_quant == "nvfp4" and k_cache.dtype == torch.uint8) and k_cache.dtype not in (
+            torch.bfloat16,
+            _FP8_KV_DTYPE,
+        ):
             raise TypeError(
-                "MSA block-sparse paged attention supports bf16 or fp8 KV only"
+                "MSA block-sparse paged attention supports bf16, fp8, or nvfp4 KV only"
             )
         if (
             mode == "extend"
@@ -870,7 +889,16 @@ def create_paged_plan(
     if force_split_kv is None:
         force_split_kv = mode == "verify" or (msa_block_sparse and mode == "decode")
     if mode == "decode" and force_split_kv and not msa_block_sparse:
-        raise ValueError("decode plans do not support split-kv")
+        # Dense decode split-kv (Phase 2): ride the same partial+merge rails
+        # as MSA decode / dense verify. The merge kernel specializes
+        # bf16/fp16/fp32 at head_dim 128 and 256 (paged/api.py merge_bdy
+        # selection); reject anything it cannot merge. Unsplit stays the
+        # default -- force_split_kv is never inferred True for dense decode.
+        if q.dtype not in (torch.float16, torch.bfloat16, torch.float32) or head_dim_vo not in (128, 256):
+            raise ValueError(
+                "dense decode split-kv requires a merge-supported output "
+                f"(dtype={q.dtype}, head_dim_vo={head_dim_vo})"
+            )
     if mode == "extend" and force_split_kv:
         raise ValueError("extend plans no longer support split-kv")
     if plan_budget is not None:
@@ -1197,6 +1225,9 @@ def create_paged_plan(
     ):
         print(
             "# b12x_paged_policy"
+            f" family={'msa' if msa_block_sparse else 'dense'}"
+            f" kv_quant={kv_quant}"
+            f" mode={mode}"
             f" batch={batch}"
             f" pages={max(max(effective_kv_len_arr), 1)}"
             f" graph_ctas_per_sm={resolved_graph_ctas_per_sm}"
@@ -1241,6 +1272,7 @@ def create_paged_plan(
         msa_topk=(_MSA_TOPK if msa_block_sparse else 0),
         msa_block_tokens=(_MSA_BLOCK_TOKENS if msa_block_sparse else 0),
         device_index=q.device.index if q.device.index is not None else torch.cuda.current_device(),
+        kv_quant=kv_quant,
     )
     return PagedPlan(
         key=key,

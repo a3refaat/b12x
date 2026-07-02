@@ -31,6 +31,12 @@ from b12x.cute.fp4 import (
     bf16_mma_m16n16k16_f32,
     bf16_rowsum_m16k16_f32,
     bfloat2_mul,
+    fp4_decode_4bytes,
+    f16x2_to_f32x2,
+    fp8_e4m3_to_f32,
+    ld_global_nc_u32,
+    ld_shared_u32,
+    st_shared_u32,
     bfloat2_to_float2_scaled,
     broadcast_f32_to_bfloat2,
     cvt_bf16x2_to_e4m3x2,
@@ -2186,6 +2192,50 @@ def _literal_update_mdo_states_fp32_pack_p(
             m_frag[mma_q, row_slot] = Float32(m_new)
 
 
+def _expand_nvfp4_interleaved_to_bf16_planes(
+    buf_base: Int32,
+    row_stride: cutlass.Constexpr,
+    plane0_base: Int32,
+    plane1_base: Int32,
+    upcast_stride_plane: cutlass.Constexpr,
+    tid: Int32,
+    num_threads: cutlass.Constexpr,
+    stage_tile_rows: cutlass.Constexpr,
+    head_dim: cutlass.Constexpr,
+):
+    """Expand a row-major SMEM buffer of packed nvfp4 records -> bf16 planes (where
+    the stock bf16 MMA reads). Each record is [e2m1 head/2][e4m3 scale head/16][pad]
+    with stride `row_stride` (16B-padded). Per u32 (4 contiguous e2m1 bytes = 8
+    channels = one 128b granule): fp4_decode_4bytes -> f16x2_to_f32x2 (exact)
+    -> * fp8_e4m3_to_f32(per-16 e4m3 scale) -> pack -> st.shared.v4 at
+    _permuted_offset_128b(row, vec, upcast_stride_plane). Bit-exact vs ref_nv.
+    """
+    bytes_per_row = head_dim // 2          # 64 e2m1 bytes per token
+    u32_per_row = bytes_per_row // 4       # 16 (each u32 = 8 channels = 1 granule)
+    granules_per_plane = 64 // 8           # 8
+    total_u32 = stage_tile_rows * u32_per_row
+    i = tid
+    while i < Int32(total_u32):
+        row = i // Int32(u32_per_row)
+        qj = i % Int32(u32_per_row)
+        base = buf_base + row * Int32(row_stride)
+        packed = ld_shared_u32(base + qj * Int32(4))
+        blk = qj // Int32(2)               # per-16 scale block (== ch // 16)
+        sc_word = ld_shared_u32(base + Int32(bytes_per_row) + (blk & Int32(0x7FFFFFFC)))
+        sc_byte = (sc_word >> ((blk & Int32(3)) * Int32(8))) & Uint32(0xFF)
+        sf = fp8_e4m3_to_f32(sc_byte)
+        h01, h23, h45, h67 = fp4_decode_4bytes(packed)
+        f0a, f0b = f16x2_to_f32x2(h01); u0 = pack_f32x2_to_bfloat2(f0a * sf, f0b * sf)
+        f1a, f1b = f16x2_to_f32x2(h23); u1 = pack_f32x2_to_bfloat2(f1a * sf, f1b * sf)
+        f2a, f2b = f16x2_to_f32x2(h45); u2 = pack_f32x2_to_bfloat2(f2a * sf, f2b * sf)
+        f3a, f3b = f16x2_to_f32x2(h67); u3 = pack_f32x2_to_bfloat2(f3a * sf, f3b * sf)
+        plane_base = cutlass.select_(qj < Int32(granules_per_plane), plane0_base, plane1_base)
+        vec = qj % Int32(granules_per_plane)
+        granule_off = row * Int32(upcast_stride_plane) + (vec ^ (row % Int32(8)))
+        st_shared_v4_u32(plane_base + granule_off * Int32(16), u0, u1, u2, u3)
+        i += Int32(num_threads)
+
+
 class PagedForwardKernel:
     def __init__(
         self,
@@ -2203,10 +2253,19 @@ class PagedForwardKernel:
         msa_block_sparse: bool = False,
         msa_union_tile: bool = False,
         page_size: int = 64,
+        kv_is_nvfp4: bool = False,
     ):
         self.dtype_q = dtype_q
         self.dtype_kv = dtype_kv
         self.dtype_kv_storage = dtype_kv_storage
+        # nvfp4: cache tensor is uint8 (packed e2m1 + e4m3 scale, 16B-padded head
+        # stride); the SMEM tile / MMA operand stays bf16 (dtype_kv_storage). The
+        # packed cache is loaded by a cp.async.bulk gather + in-SMEM expand.
+        self.kv_is_nvfp4 = bool(kv_is_nvfp4)
+        self.kv_cache_elem_dtype = cutlass.Uint8 if bool(kv_is_nvfp4) else dtype_kv_storage
+        # per-head packed record width (e2m1 + e4m3 scale) padded to a 16B-aligned
+        # stride so the cp.async gmem src is 16B-aligned (head_stride % 16 == 0).
+        self.nvfp4_store_w = ((traits.head_dim_qk // 2 + traits.head_dim_qk // 16 + 15) // 16) * 16
         self.dtype_o = dtype_o
         self.traits = traits
         self.split_kv = False
@@ -2702,7 +2761,35 @@ class PagedForwardKernel:
                 src_byte_idx = row_byte_base + vec_idx * 16
                 dst_byte_idx = stage_byte_offset + _permuted_offset_128b(row_idx, vec_idx, upcast_stride) * 16
                 vec_valid = row_valid and (vec_idx * Int32(16) < row_bytes)
-                if const_expr(fill_zero):
+                if const_expr(self.kv_is_nvfp4):
+                    # Inline nvfp4 expand: one 128b plane granule = 8 channels =
+                    # 4 packed e2m1 bytes + one per-16 e4m3 scale. Read them from
+                    # the uint8 cache (16B-padded record => 4B-aligned e2m1) and
+                    # write the expanded bf16 granule where the bf16 MMA reads.
+                    # mCacheBytes strides are uint8 byte strides (cache_elem_bytes=1).
+                    dst_u32 = shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx)
+                    if vec_valid:
+                        packed = ld_global_nc_u32(
+                            get_ptr_as_int64(mCacheBytes, row_byte_base + vec_idx * Int32(4))
+                        )
+                        blk = vec_idx // Int32(2)
+                        sc_word = ld_global_nc_u32(
+                            get_ptr_as_int64(
+                                mCacheBytes,
+                                row_byte_base + Int32(row_bytes // 4) + (blk & Int32(0x7FFFFFFC)),
+                            )
+                        )
+                        sc_byte = (sc_word >> ((blk & Int32(3)) * Int32(8))) & Uint32(0xFF)
+                        sf = fp8_e4m3_to_f32(sc_byte)
+                        h01, h23, h45, h67 = fp4_decode_4bytes(packed)
+                        f0a, f0b = f16x2_to_f32x2(h01); u0 = pack_f32x2_to_bfloat2(f0a * sf, f0b * sf)
+                        f1a, f1b = f16x2_to_f32x2(h23); u1 = pack_f32x2_to_bfloat2(f1a * sf, f1b * sf)
+                        f2a, f2b = f16x2_to_f32x2(h45); u2 = pack_f32x2_to_bfloat2(f2a * sf, f2b * sf)
+                        f3a, f3b = f16x2_to_f32x2(h67); u3 = pack_f32x2_to_bfloat2(f3a * sf, f3b * sf)
+                        st_shared_v4_u32(dst_u32, u0, u1, u2, u3)
+                    else:
+                        st_shared_v4_u32(dst_u32, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
+                elif const_expr(fill_zero):
                     _cp_async_load_128b_zfill(
                         shared_ptr_to_u32(sStageBytes.iterator + dst_byte_idx),
                         get_ptr_as_int64(mCacheBytes, src_byte_idx),
@@ -2714,6 +2801,59 @@ class PagedForwardKernel:
                         get_ptr_as_int64(mCacheBytes, src_byte_idx),
                         Int32(vec_valid),
                     )
+
+    @cute.jit
+    def _async_copy_paged_nvfp4_row(
+        self,
+        mCacheBytes: cute.Tensor,
+        mPageTable: cute.Tensor,
+        request_idx,
+        tile_token_base,
+        page_idx,
+        kv_head_idx,
+        store_w: cutlass.Constexpr,
+        page_stride_bytes,
+        token_stride_bytes,
+        head_stride_bytes,
+        buf_base_u32: Int32,
+        stage_byte_offset,
+        lane,
+        warp_linear_idx,
+        valid_rows,
+    ):
+        """nvfp4 cp.async gather: copy each token's packed record (e2m1 + e4m3 scale,
+        padded to a 16B-aligned `store_w`) ROW-MAJOR into the SMEM gather buffer.
+        The consumer expands it into the bf16 planes after cp_async_wait_group +
+        sync. Mirrors _async_copy_paged_tile_permuted_128b's row assignment."""
+        page_size = Int32(self.page_size)
+        lane_row = lane // 8
+        lane_col = lane % 8
+        for tile_iter in cutlass.range_constexpr(self.traits.num_mma_kv * 4 // self.traits.num_warps_q):
+            row_idx = Int32(warp_linear_idx * 4 + lane_row + tile_iter * self.total_warps * 4)
+            token_idx = Int32(tile_token_base + row_idx)
+            page_iter = page_idx if const_expr(self.msa_block_sparse) else token_idx // page_size
+            entry_idx = (
+                (tile_token_base - (tile_token_base // page_size) * page_size) + row_idx
+                if const_expr(self.msa_block_sparse)
+                else token_idx - page_iter * page_size
+            )
+            page_id = mPageTable[request_idx, page_iter]
+            row_valid = row_idx < valid_rows
+            row_byte_base = (
+                Int64(page_id) * Int64(page_stride_bytes)
+                + Int64(entry_idx) * Int64(token_stride_bytes)
+                + Int64(kv_head_idx) * Int64(head_stride_bytes)
+            )
+            for vec_iter in cutlass.range_constexpr((store_w + 127) // 128):
+                vec_idx = Int32(lane_col + vec_iter * 8)
+                src_byte_idx = row_byte_base + vec_idx * Int32(16)
+                dst = buf_base_u32 + stage_byte_offset + row_idx * Int32(store_w) + vec_idx * Int32(16)
+                vec_valid = row_valid and (vec_idx * Int32(16) < Int32(store_w))
+                _cp_async_load_128b_pred(
+                    dst,
+                    get_ptr_as_int64(mCacheBytes, src_byte_idx),
+                    Int32(vec_valid),
+                )
 
     @cute.jit
     def _issue_paged_kv_tma_copy_planes(
@@ -2943,8 +3083,8 @@ class PagedForwardKernel:
             )
         if const_expr(mQ.element_type != self.dtype_q):
             raise TypeError("mQ dtype must match dtype_q")
-        if const_expr(mKCache.element_type != self.dtype_kv_storage or mVCache.element_type != self.dtype_kv_storage):
-            raise TypeError("mKCache/mVCache dtype must match dtype_kv_storage")
+        if const_expr(mKCache.element_type != self.kv_cache_elem_dtype or mVCache.element_type != self.kv_cache_elem_dtype):
+            raise TypeError("mKCache/mVCache dtype must match kv_cache_elem_dtype")
         if const_expr(mO.element_type != self.dtype_o):
             raise TypeError("mO dtype must match dtype_o")
         if const_expr(mLSE.element_type != Float32):
@@ -3595,12 +3735,16 @@ class PagedForwardKernel:
             sVTC = None
         k_row_bytes = self.traits.head_dim_qk * (self.dtype_kv_storage.width // 8)
         v_row_bytes = self.traits.head_dim_vo * (self.dtype_kv_storage.width // 8)
-        k_page_stride_bytes = mKCache.stride[0] * kv_storage_bytes
-        k_token_stride_bytes = mKCache.stride[1] * kv_storage_bytes
-        k_head_stride_bytes = mKCache.stride[2] * kv_storage_bytes
-        v_page_stride_bytes = mVCache.stride[0] * kv_storage_bytes
-        v_token_stride_bytes = mVCache.stride[1] * kv_storage_bytes
-        v_head_stride_bytes = mVCache.stride[2] * kv_storage_bytes
+        # cache element size in bytes for GMEM address math: nvfp4 cache is uint8
+        # (packed), so its strides are already byte strides (x1); bf16/fp8 use the
+        # storage element size.
+        cache_elem_bytes = 1 if self.kv_is_nvfp4 else kv_storage_bytes
+        k_page_stride_bytes = mKCache.stride[0] * cache_elem_bytes
+        k_token_stride_bytes = mKCache.stride[1] * cache_elem_bytes
+        k_head_stride_bytes = mKCache.stride[2] * cache_elem_bytes
+        v_page_stride_bytes = mVCache.stride[0] * cache_elem_bytes
+        v_token_stride_bytes = mVCache.stride[1] * cache_elem_bytes
+        v_head_stride_bytes = mVCache.stride[2] * cache_elem_bytes
         q_storage_bytes = self.dtype_q.width // 8
         q_token_stride_bytes = mQ.stride[0] * q_storage_bytes
         q_head_stride_bytes = mQ.stride[1] * q_storage_bytes
@@ -6228,6 +6372,7 @@ def build_extend_forward_kernel(
     msa_block_sparse: bool = False,
     msa_union_tile: bool = False,
     page_size: int = 64,
+    kv_is_nvfp4: bool = False,
 ):
     enable_paged_kv_tma = os.environ.get("B12X_PAGED_KV_TMA", "1") != "0"
     return PagedExtendForwardKernel(
@@ -6244,4 +6389,5 @@ def build_extend_forward_kernel(
         msa_block_sparse=msa_block_sparse,
         msa_union_tile=msa_union_tile,
         page_size=page_size,
+        kv_is_nvfp4=kv_is_nvfp4,
     )

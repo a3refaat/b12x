@@ -37,6 +37,15 @@ from b12x.cute.fp4 import (
     mxfp8_mma_m16n8k32_f32_e4m3,
     shared_ptr_to_u32,
     st_shared_v4_u32,
+    # nvfp4 (bf16) indexer path (S5): expand + bf16 m16n8k16 QK
+    bf16_mma_m16n8k16_f32,
+    ldmatrix_m8n8x4_b16,
+    ld_shared_u32,
+    st_shared_u32,
+    fp4_decode_2,
+    f16x2_to_f32x2,
+    fp8_e4m3_to_f32,
+    pack_f32x2_to_bfloat2,
 )
 from cutlass import Int64
 from b12x.cute.utils import current_cuda_stream
@@ -246,14 +255,17 @@ def _page_splits_for_num_heads(num_heads: int) -> int:
     return _PAGE_SIZE // tokens_per_work
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def _paged_indexer_shared_storage_cls(
     padded_q_heads: int,
     tokens_per_work: int,
     num_q_head_tiles: int,
+    kv_quant: str = "none",
 ):
     class SharedStorage:
         pass
+
+    is_nv = kv_quant == "nvfp4"
 
     def k_page_storage():
         return cute.struct.Align[
@@ -261,10 +273,13 @@ def _paged_indexer_shared_storage_cls(
             1024,
         ]
 
+    # S5 nvfp4 path: q-stage + k-stage are bf16 (2 bytes/elem); no permuted K
+    # stage and no per-token scale buffer (block scale folds into expanded k).
+    q_bytes_elems = int(padded_q_heads) * _INDEX_HEAD_DIM * (2 if is_nv else 1)
     annotations = {
         "mbar_ptr_k": cute.struct.MemRange[cutlass.Int64, 1],
         "q_bytes": cute.struct.Align[
-            cute.struct.MemRange[cutlass.Uint8, int(padded_q_heads) * _INDEX_HEAD_DIM],
+            cute.struct.MemRange[cutlass.Uint8, q_bytes_elems],
             16,
         ],
         "weights": cute.struct.Align[
@@ -272,14 +287,23 @@ def _paged_indexer_shared_storage_cls(
             16,
         ],
     }
-    annotations["k_page"] = k_page_storage()
+    if is_nv:
+        # bf16 expanded K stage (2 bytes/elem); reuses the k_page slot.
+        annotations["k_page"] = cute.struct.Align[
+            cute.struct.MemRange[cutlass.Uint8, _PAGE_SIZE * _INDEX_HEAD_DIM * 2],
+            1024,
+        ]
+    else:
+        annotations["k_page"] = k_page_storage()
+    # k_page_perm + scales kept for both dtypes so the shared top-of-kernel setup
+    # needs no branch (unused for nvfp4: the bf16 path skips repack/per-token scale).
+    annotations["k_page_perm"] = k_page_storage()
+    annotations["scales"] = cute.struct.Align[
+        cute.struct.MemRange[cutlass.Float32, _PAGE_SIZE],
+        16,
+    ]
     annotations.update(
         {
-            "k_page_perm": k_page_storage(),
-            "scales": cute.struct.Align[
-                cute.struct.MemRange[cutlass.Float32, _PAGE_SIZE],
-                16,
-            ],
             "partial_logits": cute.struct.Align[
                 cute.struct.MemRange[
                     cutlass.Float32,
@@ -397,6 +421,11 @@ def _needs_paged_index_k_scalar_load(
     index_k_cache: torch.Tensor,
     k_quant_bytes: torch.Tensor,
 ) -> bool:
+    # S5: nvfp4 caches are always loaded+expanded cooperatively (no TMA path).
+    if index_k_cache.ndim == 2 and index_k_cache.shape[1] == _PAGE_SIZE * (
+        _INDEX_HEAD_DIM // 2 + _INDEX_HEAD_DIM // 16
+    ):
+        return True
     # Real serving caches are large enough for the normal TMA path. Tiny
     # strided caches appear in fake/warmup runs and should still be valid, so
     # load those pages cooperatively instead of depending on tiny strided TMA
@@ -604,6 +633,101 @@ def _compute_mxfp8_tile_partials(
 
 
 @cute.jit
+def _load_and_expand_index_k_page_nvfp4(
+    k_e2m1_bytes: cute.Tensor,    # [pages, 64, 64] uint8 e2m1 (2 ch/byte, even=low)
+    k_scale_bytes: cute.Tensor,   # [pages, 64, 8] uint8 e4m3 per-16-block scale
+    page_id: Int32,
+    s_k_bf16_base: Int32,         # bf16 [64,128] row-major k-stage (SMEM addr)
+    lane_linear: Int32,
+):
+    """S5: load one nvfp4 index-K page (e2m1 + per-16 e4m3) and expand to a bf16
+    [64,128] row-major SMEM stage. Each e2m1 byte -> 2 bf16 channels; the per-16
+    block scale folds into the value (no per-token scale downstream). Proven
+    bit-exact in tools/nvfp4-kv/bf16_nvfp4_qk_micro.py."""
+    linear = lane_linear
+    total = Int32(_PAGE_SIZE * (_INDEX_HEAD_DIM // 2))   # 64 tok * 64 e2m1 bytes
+    while linear < total:
+        tok = linear // Int32(_INDEX_HEAD_DIM // 2)
+        j = linear - tok * Int32(_INDEX_HEAD_DIM // 2)   # 0..63 -> channels 2j,2j+1
+        byte = Uint32(k_e2m1_bytes[page_id, tok, j])
+        sbyte = Uint32(k_scale_bytes[page_id, tok, j // Int32(8)])
+        f0, f1 = f16x2_to_f32x2(fp4_decode_2(byte))
+        sf = fp8_e4m3_to_f32(sbyte)
+        bf = pack_f32x2_to_bfloat2(f0 * sf, f1 * sf)
+        st_shared_u32(s_k_bf16_base + (tok * Int32(_INDEX_HEAD_DIM) + j * Int32(2)) * Int32(2), bf)
+        linear += Int32(_PAGED_THREADS_PER_CTA)
+
+
+@cute.jit
+def _compute_bf16_tile_partials(
+    s_q_bf16_base: Int32,        # bf16 [padded_q_heads,128] row-major q-stage (SMEM addr)
+    s_w: cute.Tensor,
+    num_heads: Int32,
+    k_bf16_base: Int32,          # bf16 [64,128] row-major k-stage (SMEM addr)
+    token_base: Int32,
+    head_tile_base: Int32,
+    lane: Int32,
+    s_partial_logits: cute.Tensor,
+    partial_row_base: Int32,
+    head_tile_slot: Int32,
+    score_mode: cutlass.Constexpr[int] = IndexerScoreMode.NSA_RELU_SUM,
+):
+    """S5 bf16 port of _compute_mxfp8_tile_partials. Same n8 token-grouping +
+    head-sum epilogue (identical D n-layout); only the inner contraction is
+    bf16 m16n8k16 (q via ldmatrix from the bf16 q-stage; k = manual bf16 pairs
+    from the bf16 k-stage; 8 k16 iters). q,k are full precision so the per-token
+    q_scale/k_scale are gone (block scale folded into k); the head weight w (=
+    MSA_SM_SCALE for the MSA path) is applied in the epilogue, unchanged.
+    Frag layout proven in tools/nvfp4-kv/bf16_qk_micro.py."""
+    group_id = lane // Int32(4)
+    thread_id_in_group = lane % Int32(4)
+    col_pair_base = thread_id_in_group * Int32(2)
+    a_row = (lane & Int32(7)) + ((lane >> Int32(3)) & Int32(1)) * Int32(8)
+    a_col = (lane >> Int32(4)) * Int32(8)
+    b_token = token_base + group_id                  # B n-index = lane//4
+    q0_acc = Float32(0.0)
+    q1_acc = Float32(0.0)
+    q2_acc = Float32(0.0)
+    q3_acc = Float32(0.0)
+    for kk in cutlass.range_constexpr(_INDEX_HEAD_DIM // 16):
+        k0 = Int32(kk * 16)
+        a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(
+            s_q_bf16_base + ((head_tile_base + a_row) * Int32(_INDEX_HEAD_DIM) + a_col + k0) * Int32(2)
+        )
+        b0 = ld_shared_u32(k_bf16_base + (b_token * Int32(_INDEX_HEAD_DIM) + k0 + col_pair_base) * Int32(2))
+        b1 = ld_shared_u32(k_bf16_base + (b_token * Int32(_INDEX_HEAD_DIM) + k0 + Int32(8) + col_pair_base) * Int32(2))
+        q0_acc, q1_acc, q2_acc, q3_acc = bf16_mma_m16n8k16_f32(
+            q0_acc, q1_acc, q2_acc, q3_acc, a0, a1, a2, a3, b0, b1
+        )
+
+    head0 = head_tile_base + group_id
+    head1 = head0 + Int32(8)
+    w0 = Float32(0.0)
+    w1 = Float32(0.0)
+    if head0 < num_heads:
+        w0 = Float32(s_w[head0])
+    if head1 < num_heads:
+        w1 = Float32(s_w[head1])
+    col0 = col_pair_base
+    col1 = col_pair_base + Int32(1)
+    if cutlass.const_expr(score_mode == IndexerScoreMode.MSA_BILINEAR):
+        partial0 = Float32(q0_acc * w0)
+        partial0 = Float32(partial0 + q2_acc * w1)
+        partial1 = Float32(q1_acc * w0)
+        partial1 = Float32(partial1 + q3_acc * w1)
+    else:
+        partial0 = Float32(attention_ops.fmax(q0_acc, Float32(0.0)) * w0)
+        partial0 = Float32(partial0 + attention_ops.fmax(q2_acc, Float32(0.0)) * w1)
+        partial1 = Float32(attention_ops.fmax(q1_acc, Float32(0.0)) * w0)
+        partial1 = Float32(partial1 + attention_ops.fmax(q3_acc, Float32(0.0)) * w1)
+    partial0 = _reduce_column_pair_sum(partial0)
+    partial1 = _reduce_column_pair_sum(partial1)
+    if group_id == Int32(0):
+        s_partial_logits[partial_row_base + col0, head_tile_slot] = partial0
+        s_partial_logits[partial_row_base + col1, head_tile_slot] = partial1
+
+
+@cute.jit
 def _compute_mxfp8_tile_head_token_max(
     s_q_bytes: cute.Tensor,
     s_w: cute.Tensor,
@@ -737,6 +861,7 @@ class SparseNSAPagedLogitsKernel:
         tile_block_q: int = _PAGED_TILED_BLOCK_Q,
         tile_block_k: int = _PAGED_TILED_BLOCK_K,
         score_mode: int = IndexerScoreMode.NSA_RELU_SUM,
+        kv_quant: str = "none",
     ):
         self.persistent_ctas = int(persistent_ctas)
         self.num_heads_static = int(num_heads_static)
@@ -744,6 +869,7 @@ class SparseNSAPagedLogitsKernel:
         self.tile_block_q = int(tile_block_q)
         self.tile_block_k = int(tile_block_k)
         self.score_mode = int(score_mode)
+        self.kv_quant = str(kv_quant)   # S5: "nvfp4" -> bf16 expand + bf16 QK
         if self.tiled_output and self.tile_block_k != _PAGED_TILED_BLOCK_K:
             raise ValueError(
                 f"paged tiled logits currently require block_k={_PAGED_TILED_BLOCK_K}, "
@@ -764,6 +890,7 @@ class SparseNSAPagedLogitsKernel:
             self.padded_q_heads,
             self.tokens_per_work,
             self.num_q_head_tiles,
+            self.kv_quant,
         )
 
     @cute.jit
@@ -903,6 +1030,9 @@ class SparseNSAPagedLogitsKernel:
             s_k_page_stage,
         )
         use_scalar_k_load_flag = Int32(use_scalar_k_load[Int32(0)])
+        # S5: hoist the q-stage SMEM base addr OUT of the dynamic `if cta_idx`
+        # block (all storage.* member access must be hoisted, like the fp8 path).
+        q_bytes_base_addr = shared_ptr_to_u32(storage.q_bytes.data_ptr())
         if cta_idx < total_work:
             if tx == 0:
                 cute.arch.mbarrier_init(mbar_ptr_k, Int32(1))
@@ -911,16 +1041,35 @@ class SparseNSAPagedLogitsKernel:
 
             num_heads = Int32(self.num_heads_static)
             q_linear = tx
-            total_q_bytes = Int32(self.padded_q_heads * _INDEX_HEAD_DIM)
-            while q_linear < total_q_bytes:
-                head_idx = q_linear // Int32(_INDEX_HEAD_DIM)
-                col_idx = q_linear - head_idx * Int32(_INDEX_HEAD_DIM)
-                s_q[head_idx, col_idx] = (
-                    q_bytes[q_idx, head_idx, col_idx]
-                    if head_idx < num_heads
-                    else cutlass.Uint8(0)
-                )
-                q_linear += Int32(_PAGED_THREADS_PER_CTA)
+            if cutlass.const_expr(self.kv_quant == "nvfp4"):
+                # Expand fp8 q -> bf16 q-stage (the bf16 MMA needs bf16 q). q stays
+                # fp8 on the wire; q_scale rides the weights exactly like the fp8
+                # path, so the API/caller are unchanged.
+                total_pairs = Int32(self.padded_q_heads * (_INDEX_HEAD_DIM // 2))
+                while q_linear < total_pairs:
+                    head_idx = q_linear // Int32(_INDEX_HEAD_DIM // 2)
+                    pair = q_linear - head_idx * Int32(_INDEX_HEAD_DIM // 2)
+                    c0 = pair * Int32(2)
+                    bf = Uint32(0)
+                    if head_idx < num_heads:
+                        f0 = fp8_e4m3_to_f32(Uint32(q_bytes[q_idx, head_idx, c0]))
+                        f1 = fp8_e4m3_to_f32(Uint32(q_bytes[q_idx, head_idx, c0 + Int32(1)]))
+                        bf = pack_f32x2_to_bfloat2(f0, f1)
+                    st_shared_u32(
+                        q_bytes_base_addr + (head_idx * Int32(_INDEX_HEAD_DIM) + c0) * Int32(2), bf
+                    )
+                    q_linear += Int32(_PAGED_THREADS_PER_CTA)
+            else:
+                total_q_bytes = Int32(self.padded_q_heads * _INDEX_HEAD_DIM)
+                while q_linear < total_q_bytes:
+                    head_idx = q_linear // Int32(_INDEX_HEAD_DIM)
+                    col_idx = q_linear - head_idx * Int32(_INDEX_HEAD_DIM)
+                    s_q[head_idx, col_idx] = (
+                        q_bytes[q_idx, head_idx, col_idx]
+                        if head_idx < num_heads
+                        else cutlass.Uint8(0)
+                    )
+                    q_linear += Int32(_PAGED_THREADS_PER_CTA)
 
             w_linear = tx
             while w_linear < Int32(self.padded_q_heads):
@@ -942,34 +1091,42 @@ class SparseNSAPagedLogitsKernel:
                 if (page_base < seq_len) & (source_page_col < Int32(real_page_table.shape[1])):
                     page_id = Int32(real_page_table[q_idx, source_page_col])
                     if page_id >= Int32(0):
-                        if use_scalar_k_load_flag != Int32(0):
-                            _load_index_k_page_scalar(
-                                k_quant_bytes,
-                                page_id,
-                                s_k_page_stage,
-                                tx,
+                        if cutlass.const_expr(self.kv_quant == "nvfp4"):
+                            # S5: load e2m1 page + expand x e4m3 -> bf16 k-stage (no
+                            # TMA/mbar, no repack, no per-token scale).
+                            _load_and_expand_index_k_page_nvfp4(
+                                k_quant_bytes, k_scales, page_id, k_page_base_addr, tx
                             )
+                            cute.arch.sync_threads()
                         else:
-                            if warp_idx == Int32(0):
-                                _issue_index_k_tma_copy(
-                                    load_k_tma,
-                                    producer_state,
-                                    mbar_ptr_k,
-                                    Int32(_PAGE_SIZE * _INDEX_HEAD_DIM),
+                            if use_scalar_k_load_flag != Int32(0):
+                                _load_index_k_page_scalar(
+                                    k_quant_bytes,
                                     page_id,
+                                    s_k_page_stage,
+                                    tx,
                                 )
-                        scale_idx = tx
-                        while scale_idx < Int32(_PAGE_SIZE):
-                            s_scale[scale_idx] = Float32(k_scales[page_id, scale_idx])
-                            scale_idx += Int32(_PAGED_THREADS_PER_CTA)
-                        if use_scalar_k_load_flag == Int32(0):
-                            cute.arch.mbarrier_wait(
-                                mbar_ptr_k + consumer_state.index,
-                                phase=consumer_state.phase,
-                            )
-                        cute.arch.sync_threads()
-                        _repack_k_page_to_permuted(k_page_base_addr, k_page_perm_base_addr, tx)
-                        cute.arch.sync_threads()
+                            else:
+                                if warp_idx == Int32(0):
+                                    _issue_index_k_tma_copy(
+                                        load_k_tma,
+                                        producer_state,
+                                        mbar_ptr_k,
+                                        Int32(_PAGE_SIZE * _INDEX_HEAD_DIM),
+                                        page_id,
+                                    )
+                            scale_idx = tx
+                            while scale_idx < Int32(_PAGE_SIZE):
+                                s_scale[scale_idx] = Float32(k_scales[page_id, scale_idx])
+                                scale_idx += Int32(_PAGED_THREADS_PER_CTA)
+                            if use_scalar_k_load_flag == Int32(0):
+                                cute.arch.mbarrier_wait(
+                                    mbar_ptr_k + consumer_state.index,
+                                    phase=consumer_state.phase,
+                                )
+                            cute.arch.sync_threads()
+                            _repack_k_page_to_permuted(k_page_base_addr, k_page_perm_base_addr, tx)
+                            cute.arch.sync_threads()
 
                         valid_slots = seq_len - page_base
                         if valid_slots > Int32(_PAGE_SIZE):
@@ -989,19 +1146,34 @@ class SparseNSAPagedLogitsKernel:
                             cute.arch.sync_threads()
                             if token_base < valid_slots:
                                 head_tile_base = head_tile_slot * Int32(_PAGED_Q_HEAD_TILE)
-                                _compute_mxfp8_tile_partials(
-                                    s_q,
-                                    s_w,
-                                    num_heads,
-                                    k_page_perm_base_addr,
-                                    token_base,
-                                    head_tile_base,
-                                    lane,
-                                    s_partial_logits,
-                                    token_group * Int32(_PAGED_TOKENS_PER_GROUP),
-                                    head_tile_slot,
-                                    self.score_mode,
-                                )
+                                if cutlass.const_expr(self.kv_quant == "nvfp4"):
+                                    _compute_bf16_tile_partials(
+                                        q_bytes_base_addr,
+                                        s_w,
+                                        num_heads,
+                                        k_page_base_addr,
+                                        token_base,
+                                        head_tile_base,
+                                        lane,
+                                        s_partial_logits,
+                                        token_group * Int32(_PAGED_TOKENS_PER_GROUP),
+                                        head_tile_slot,
+                                        self.score_mode,
+                                    )
+                                else:
+                                    _compute_mxfp8_tile_partials(
+                                        s_q,
+                                        s_w,
+                                        num_heads,
+                                        k_page_perm_base_addr,
+                                        token_base,
+                                        head_tile_base,
+                                        lane,
+                                        s_partial_logits,
+                                        token_group * Int32(_PAGED_TOKENS_PER_GROUP),
+                                        head_tile_slot,
+                                        self.score_mode,
+                                    )
                             cute.arch.sync_threads()
                             if (head_tile_slot == Int32(0)) & (lane < Int32(_PAGED_TOKENS_PER_GROUP)):
                                 slot_idx = token_base + lane
@@ -1014,7 +1186,10 @@ class SparseNSAPagedLogitsKernel:
                                             logit + s_partial_logits[partial_row, head_tile_idx]
                                         )
                                         head_tile_idx += Int32(1)
-                                    value = Float32(logit * s_scale[slot_idx])
+                                    if cutlass.const_expr(self.kv_quant == "nvfp4"):
+                                        value = logit   # block scale folded into bf16 k; no per-token scale
+                                    else:
+                                        value = Float32(logit * s_scale[slot_idx])
                                     if cutlass.const_expr(self.tiled_output):
                                         tile_block_q = Int32(self.tile_block_q)
                                         tile_block_k = Int32(self.tile_block_k)
@@ -1144,11 +1319,13 @@ class SparseNSAScheduledSingleRowLogitsKernel:
         num_heads_static: int,
         score_mode: int = IndexerScoreMode.NSA_RELU_SUM,
         output_mode: int = IndexerOutputMode.TOKEN_LOGITS,
+        kv_quant: str = "none",
     ):
         self.parallel_ctas = int(parallel_ctas)
         self.num_heads_static = int(num_heads_static)
         self.score_mode = int(score_mode)
         self.output_mode = int(output_mode)
+        self.kv_quant = str(kv_quant)   # S5: "nvfp4" -> bf16 expand + bf16 QK
         self.num_q_head_tiles = _num_q_head_tiles(self.num_heads_static)
         if self.num_q_head_tiles not in (1, 2, 4):
             raise ValueError(
@@ -1156,6 +1333,8 @@ class SparseNSAScheduledSingleRowLogitsKernel:
             )
         if self.output_mode == IndexerOutputMode.PAGE_HEAD_MAX and self.num_heads_static > _PAGED_Q_HEAD_TILE:
             raise ValueError("scheduled page-head-max output supports at most 16 heads")
+        if self.kv_quant == "nvfp4" and self.output_mode == IndexerOutputMode.PAGE_HEAD_MAX:
+            raise ValueError("nvfp4 scheduled single-row kernel only supports TOKEN_LOGITS output")
         self.padded_q_heads = self.num_q_head_tiles * _PAGED_Q_HEAD_TILE
         self.token_groups = _PAGED_WARPS_PER_CTA // self.num_q_head_tiles
         self.tokens_per_work = _PAGED_TOKENS_PER_GROUP * self.token_groups
@@ -1167,6 +1346,7 @@ class SparseNSAScheduledSingleRowLogitsKernel:
             self.padded_q_heads,
             self.tokens_per_work,
             self.num_q_head_tiles,
+            self.kv_quant,
         )
 
     @cute.jit
@@ -1301,6 +1481,9 @@ class SparseNSAScheduledSingleRowLogitsKernel:
         )
         use_scalar_k_load_flag = Int32(use_scalar_k_load[Int32(0)])
         PAGE_HEAD_MAX = cutlass.const_expr(self.output_mode == IndexerOutputMode.PAGE_HEAD_MAX)
+        # S5: hoist q-stage SMEM base addr OUT of the dynamic schedule `if`
+        # (all storage.* access must be hoisted, like k_page_base_addr above).
+        q_bytes_base_addr = shared_ptr_to_u32(storage.q_bytes.data_ptr())
 
         if (
             (start_q_idx == Int32(0))
@@ -1314,16 +1497,34 @@ class SparseNSAScheduledSingleRowLogitsKernel:
 
             num_heads = Int32(self.num_heads_static)
             q_linear = tx
-            total_q_bytes = Int32(self.padded_q_heads * _INDEX_HEAD_DIM)
-            while q_linear < total_q_bytes:
-                head_idx = q_linear // Int32(_INDEX_HEAD_DIM)
-                col_idx = q_linear - head_idx * Int32(_INDEX_HEAD_DIM)
-                s_q[head_idx, col_idx] = (
-                    q_bytes[Int32(0), head_idx, col_idx]
-                    if head_idx < num_heads
-                    else cutlass.Uint8(0)
-                )
-                q_linear += Int32(_PAGED_THREADS_PER_CTA)
+            if cutlass.const_expr(self.kv_quant == "nvfp4"):
+                # Expand fp8 q -> bf16 q-stage (bf16 MMA needs bf16 q). q stays
+                # fp8 on the wire; q_scale rides the weights exactly like fp8.
+                total_pairs = Int32(self.padded_q_heads * (_INDEX_HEAD_DIM // 2))
+                while q_linear < total_pairs:
+                    head_idx = q_linear // Int32(_INDEX_HEAD_DIM // 2)
+                    pair = q_linear - head_idx * Int32(_INDEX_HEAD_DIM // 2)
+                    c0 = pair * Int32(2)
+                    bf = Uint32(0)
+                    if head_idx < num_heads:
+                        f0 = fp8_e4m3_to_f32(Uint32(q_bytes[Int32(0), head_idx, c0]))
+                        f1 = fp8_e4m3_to_f32(Uint32(q_bytes[Int32(0), head_idx, c0 + Int32(1)]))
+                        bf = pack_f32x2_to_bfloat2(f0, f1)
+                    st_shared_u32(
+                        q_bytes_base_addr + (head_idx * Int32(_INDEX_HEAD_DIM) + c0) * Int32(2), bf
+                    )
+                    q_linear += Int32(_PAGED_THREADS_PER_CTA)
+            else:
+                total_q_bytes = Int32(self.padded_q_heads * _INDEX_HEAD_DIM)
+                while q_linear < total_q_bytes:
+                    head_idx = q_linear // Int32(_INDEX_HEAD_DIM)
+                    col_idx = q_linear - head_idx * Int32(_INDEX_HEAD_DIM)
+                    s_q[head_idx, col_idx] = (
+                        q_bytes[Int32(0), head_idx, col_idx]
+                        if head_idx < num_heads
+                        else cutlass.Uint8(0)
+                    )
+                    q_linear += Int32(_PAGED_THREADS_PER_CTA)
 
             w_linear = tx
             while w_linear < Int32(self.padded_q_heads):
@@ -1343,34 +1544,42 @@ class SparseNSAScheduledSingleRowLogitsKernel:
                 if page_base < seq_len:
                     page_id = Int32(real_page_table[Int32(0), page_col])
                     if page_id >= Int32(0):
-                        if use_scalar_k_load_flag != Int32(0):
-                            _load_index_k_page_scalar(
-                                k_quant_bytes,
-                                page_id,
-                                s_k_page_stage,
-                                tx,
+                        if cutlass.const_expr(self.kv_quant == "nvfp4"):
+                            # S5: load e2m1 page + expand x e4m3 -> bf16 k-stage
+                            # (no TMA/mbar, no repack, no per-token scale).
+                            _load_and_expand_index_k_page_nvfp4(
+                                k_quant_bytes, k_scales, page_id, k_page_base_addr, tx
                             )
+                            cute.arch.sync_threads()
                         else:
-                            if warp_idx == Int32(0):
-                                _issue_index_k_tma_copy(
-                                    load_k_tma,
-                                    producer_state,
-                                    mbar_ptr_k,
-                                    Int32(_PAGE_SIZE * _INDEX_HEAD_DIM),
+                            if use_scalar_k_load_flag != Int32(0):
+                                _load_index_k_page_scalar(
+                                    k_quant_bytes,
                                     page_id,
+                                    s_k_page_stage,
+                                    tx,
                                 )
-                        scale_idx = tx
-                        while scale_idx < Int32(_PAGE_SIZE):
-                            s_scale[scale_idx] = Float32(k_scales[page_id, scale_idx])
-                            scale_idx += Int32(_PAGED_THREADS_PER_CTA)
-                        if use_scalar_k_load_flag == Int32(0):
-                            cute.arch.mbarrier_wait(
-                                mbar_ptr_k + consumer_state.index,
-                                phase=consumer_state.phase,
-                            )
-                        cute.arch.sync_threads()
-                        _repack_k_page_to_permuted(k_page_base_addr, k_page_perm_base_addr, tx)
-                        cute.arch.sync_threads()
+                            else:
+                                if warp_idx == Int32(0):
+                                    _issue_index_k_tma_copy(
+                                        load_k_tma,
+                                        producer_state,
+                                        mbar_ptr_k,
+                                        Int32(_PAGE_SIZE * _INDEX_HEAD_DIM),
+                                        page_id,
+                                    )
+                            scale_idx = tx
+                            while scale_idx < Int32(_PAGE_SIZE):
+                                s_scale[scale_idx] = Float32(k_scales[page_id, scale_idx])
+                                scale_idx += Int32(_PAGED_THREADS_PER_CTA)
+                            if use_scalar_k_load_flag == Int32(0):
+                                cute.arch.mbarrier_wait(
+                                    mbar_ptr_k + consumer_state.index,
+                                    phase=consumer_state.phase,
+                                )
+                            cute.arch.sync_threads()
+                            _repack_k_page_to_permuted(k_page_base_addr, k_page_perm_base_addr, tx)
+                            cute.arch.sync_threads()
 
                         valid_slots = seq_len - page_base
                         if valid_slots > Int32(_PAGE_SIZE):
@@ -1414,6 +1623,20 @@ class SparseNSAScheduledSingleRowLogitsKernel:
                                         s_page_partials,
                                         token_group,
                                     )
+                                elif cutlass.const_expr(self.kv_quant == "nvfp4"):
+                                    _compute_bf16_tile_partials(
+                                        q_bytes_base_addr,
+                                        s_w,
+                                        num_heads,
+                                        k_page_base_addr,
+                                        token_base,
+                                        head_tile_base,
+                                        lane,
+                                        s_partial_logits,
+                                        token_group * Int32(_PAGED_TOKENS_PER_GROUP),
+                                        head_tile_slot,
+                                        self.score_mode,
+                                    )
                                 else:
                                     _compute_mxfp8_tile_partials(
                                         s_q,
@@ -1441,9 +1664,13 @@ class SparseNSAScheduledSingleRowLogitsKernel:
                                                 logit + s_partial_logits[partial_row, head_tile_idx]
                                             )
                                             head_tile_idx += Int32(1)
-                                        logits_out[Int32(0), page_base + slot_idx] = Float32(
-                                            logit * s_scale[slot_idx]
-                                        )
+                                        if cutlass.const_expr(self.kv_quant == "nvfp4"):
+                                            # block scale folded into bf16 k; no per-token scale
+                                            logits_out[Int32(0), page_base + slot_idx] = logit
+                                        else:
+                                            logits_out[Int32(0), page_base + slot_idx] = Float32(
+                                                logit * s_scale[slot_idx]
+                                            )
                             cute.arch.sync_threads()
                             split_idx += Int32(1)
                         if cutlass.const_expr(PAGE_HEAD_MAX):
@@ -1832,8 +2059,11 @@ def _build_sparse_nsa_paged_kernel(
     persistent_ctas: int,
     num_heads_static: int,
     score_mode: int = IndexerScoreMode.NSA_RELU_SUM,
+    kv_quant: str = "none",
 ) -> SparseNSAPagedLogitsKernel:
-    return SparseNSAPagedLogitsKernel(persistent_ctas, num_heads_static, score_mode=score_mode)
+    return SparseNSAPagedLogitsKernel(
+        persistent_ctas, num_heads_static, score_mode=score_mode, kv_quant=kv_quant
+    )
 
 
 @lru_cache(maxsize=32)
@@ -1878,12 +2108,14 @@ def _build_sparse_nsa_schedule_single_row_kernel(
     num_heads_static: int,
     score_mode: int = IndexerScoreMode.NSA_RELU_SUM,
     output_mode: int = IndexerOutputMode.TOKEN_LOGITS,
+    kv_quant: str = "none",
 ) -> SparseNSAScheduledSingleRowLogitsKernel:
     return SparseNSAScheduledSingleRowLogitsKernel(
         parallel_ctas,
         num_heads_static,
         score_mode,
         output_mode,
+        kv_quant,
     )
 
 
@@ -1908,6 +2140,17 @@ def _split_index_k_cache_runtime_views(index_k_cache: torch.Tensor) -> tuple[tor
             f"index_k_cache must have a contiguous last dimension, got stride={index_k_cache.stride()}"
         )
     num_pages = index_k_cache.shape[0]
+    # S5: nvfp4 L1 page-major cache row = [64*64 e2m1 | 64*8 e4m3] (4608); detect
+    # by width and return e2m1 [pages,64,64] + e4m3 scale [pages,64,8] (uint8).
+    if index_k_cache.shape[1] == _PAGE_SIZE * (_INDEX_HEAD_DIM // 2 + _INDEX_HEAD_DIM // 16):
+        e2m1_bytes = _PAGE_SIZE * (_INDEX_HEAD_DIM // 2)
+        k_quant_bytes = index_k_cache[:, :e2m1_bytes].view(
+            num_pages, _PAGE_SIZE, _INDEX_HEAD_DIM // 2
+        )
+        k_scales = index_k_cache[:, e2m1_bytes:].view(
+            num_pages, _PAGE_SIZE, _INDEX_HEAD_DIM // 16
+        )
+        return k_quant_bytes, k_scales
     data_bytes = _PAGE_SIZE * _INDEX_HEAD_DIM
     k_quant_bytes = index_k_cache[:, :data_bytes].view(num_pages, _PAGE_SIZE, _INDEX_HEAD_DIM)
     k_scales = (
@@ -1960,7 +2203,10 @@ def supports_paged_logits_kernel(
         return False
     if seqlens_per_query.ndim != 1 or seqlens_per_query.shape[0] != q_fp8.shape[0]:
         return False
-    if index_k_cache.ndim != 2 or index_k_cache.shape[1] != _PAGE_SIZE * (_INDEX_HEAD_DIM + _SCALE_BYTES):
+    if index_k_cache.ndim != 2 or index_k_cache.shape[1] not in (
+        _PAGE_SIZE * (_INDEX_HEAD_DIM + _SCALE_BYTES),                 # fp8 row
+        _PAGE_SIZE * (_INDEX_HEAD_DIM // 2 + _INDEX_HEAD_DIM // 16),   # S5 nvfp4 row
+    ):
         return False
     if q_fp8.dtype != torch.float8_e4m3fn:
         return False
@@ -2166,7 +2412,11 @@ def run_paged_logits_kernel(
         _to_kernel_tensor(k_quant_bytes, cutlass.Uint8),
         _to_kernel_tensor(k_tma_desc_ptrs, cutlass.Int64, assumed_align=8),
         _to_kernel_tensor(use_scalar_k_load_tensor, cutlass.Int32, assumed_align=4),
-        _to_kernel_tensor(k_scales, cutlass.Float32, assumed_align=4),
+        _to_kernel_tensor(
+            k_scales,
+            cutlass.Uint8 if k_scales.dtype == torch.uint8 else cutlass.Float32,
+            assumed_align=4,
+        ),
         _to_kernel_tensor(real_page_table_kernel, cutlass.Int32, assumed_align=4),
         _to_kernel_tensor(seqlens_per_query_kernel, cutlass.Int32, assumed_align=4),
     )
@@ -2219,14 +2469,22 @@ def run_paged_logits_kernel(
             if schedule_metadata.is_contiguous()
             else schedule_metadata.contiguous()
         )
+    # S5: nvfp4 index-K is implemented only on the base (non-scheduled) kernel;
+    # force it past the scheduled single/multi-row routes (which 2D-index the
+    # per-token fp8 scale and would mis-read the 3D nvfp4 block scales).
+    _paged_nvfp4 = index_k_cache.shape[1] == _PAGE_SIZE * (
+        _INDEX_HEAD_DIM // 2 + _INDEX_HEAD_DIM // 16
+    )
     if _should_use_schedule_single_row_kernel(q_rows=rows, max_pages=max_pages):
         if schedule_metadata is None:
             raise ValueError("schedule_metadata is required for the scheduled single-row decode path")
+        # S5: nvfp4 now supported on the single-row scheduled kernel (bf16 expand).
         kernel = _build_sparse_nsa_schedule_single_row_kernel(
             _SCHEDULE_SINGLE_ROW_PARALLEL_CTAS,
             q_fp8.shape[1],
             score_mode,
             output_mode,
+            "nvfp4" if _paged_nvfp4 else "none",
         )
         args = (
             *common_args,
@@ -2245,7 +2503,7 @@ def run_paged_logits_kernel(
                 dynamic_dims=(0,),
             ),
         )
-    elif _should_use_schedule_multi_row_kernel(q_rows=rows, max_pages=max_pages):
+    elif (not _paged_nvfp4) and _should_use_schedule_multi_row_kernel(q_rows=rows, max_pages=max_pages):
         if schedule_metadata is None:
             raise ValueError("schedule_metadata is required for the scheduled multi-row decode path")
         kernel = _build_sparse_nsa_schedule_multi_row_kernel(
@@ -2284,6 +2542,10 @@ def run_paged_logits_kernel(
             persistent_ctas,
             q_fp8.shape[1],
             score_mode,
+            "nvfp4"
+            if index_k_cache.shape[1]
+            == _PAGE_SIZE * (_INDEX_HEAD_DIM // 2 + _INDEX_HEAD_DIM // 16)
+            else "none",
         )
         args = (
             *common_args,
