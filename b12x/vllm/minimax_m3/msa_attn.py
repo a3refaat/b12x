@@ -28,7 +28,17 @@ from vllm.config import get_current_vllm_config
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseImpl,
 )
-from b12x.attention.paged.tuning.policy import debug_paged_policy_enabled
+from b12x.attention.paged.tuning.policy import (
+    attn_meta_once_enabled,
+    debug_paged_policy_enabled,
+)
+
+_USE_ATTN_META_ONCE = attn_meta_once_enabled()
+# Phase 4 meta-once ownership: the FIRST-constructed MSA impl (= first MSA
+# layer in model order, which also executes first every step) owns the
+# per-step decode replay-metadata copy + runtime chunk update; the other 56
+# layers share the same scratch storage + identical plans and skip it.
+_MSA_META_OWNER_TAKEN = [False]
 from b12x.integration.attention import (
     B12XPagedAttentionScratchCaps,
     plan_paged_attention_scratch,
@@ -71,6 +81,8 @@ class MiniMaxM3SparseB12xImpl(MiniMaxM3SparseImpl):
         # the planner/kernel to the native nvfp4 load+expand path.
         self.use_nvfp4 = self.kv_cache_dtype == "nvfp4"
         self._kv_quant = "nvfp4" if self.use_nvfp4 else "none"
+        self._attn_meta_owner = not _MSA_META_OWNER_TAKEN[0]
+        _MSA_META_OWNER_TAKEN[0] = True
         cfg = get_current_vllm_config()
         # The extend plan's max_total_q PINS the prefill compile: it MUST be the
         # server's max_num_batched_tokens (the only knob we let drive the JIT),
@@ -161,7 +173,9 @@ class MiniMaxM3SparseB12xImpl(MiniMaxM3SparseImpl):
         binding = plan.bind(
             scratch=scratch, q=q, k_cache=k_cache, v_cache=v_cache, output=out,
             page_table=d.block_table, cache_seqlens=d.seq_lens, cu_seqlens_q=cu,
-            q2k_indices=q2k, k_descale=kd, v_descale=vd)
+            q2k_indices=q2k, k_descale=kd, v_descale=vd,
+            skip_replay_metadata_update=(
+                _USE_ATTN_META_ONCE and not self._attn_meta_owner))
         paged_attention_forward(binding=binding)
 
     # ---- spec-decode verify (q_len>1) = MULTI-ROW block-sparse DECODE.

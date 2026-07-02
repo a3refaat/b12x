@@ -44,9 +44,15 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import get_kv_cache_layout
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 from b12x.attention.paged.tuning.policy import (
+    attn_meta_once_enabled,
     debug_paged_policy_enabled,
     dense_decode_split_kv_enabled,
 )
+
+_USE_ATTN_META_ONCE = attn_meta_once_enabled()
+# Phase 4 meta-once ownership (see msa_attn.py): first dense layer owns the
+# per-step replay-metadata copy + update; the other dense layers skip it.
+_DENSE_META_OWNER_TAKEN = [False]
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseMetadata,
     MiniMaxM3SparseMetadataBuilder,
@@ -337,10 +343,15 @@ class B12XAttentionImpl(AttentionImpl):
         plan, scratch, cu = self._decode_ctx(
             batch, int(d.block_table.shape[1]), ncb, q.dtype, k_cache.dtype, device)
         kd, vd = self._descales(layer, batch, device)
+        if not hasattr(self, "_attn_meta_owner"):
+            self._attn_meta_owner = not _DENSE_META_OWNER_TAKEN[0]
+            _DENSE_META_OWNER_TAKEN[0] = True
         binding = plan.bind(
             scratch=scratch, q=q, k_cache=k_cache, v_cache=v_cache, output=out,
             page_table=d.block_table, cache_seqlens=d.seq_lens, cu_seqlens_q=cu,
-            q2k_indices=None, k_descale=kd, v_descale=vd)
+            q2k_indices=None, k_descale=kd, v_descale=vd,
+            skip_replay_metadata_update=(
+                _USE_ATTN_META_ONCE and not self._attn_meta_owner))
         paged_attention_forward(binding=binding)
 
     # ---- spec-decode verify (q_len>1) = MULTI-ROW DECODE. The nd = batch*q_len

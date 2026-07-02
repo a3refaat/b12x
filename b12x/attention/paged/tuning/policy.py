@@ -118,6 +118,19 @@ def dense_decode_split_kv_enabled() -> bool:
     return os.environ.get("B12X_DENSE_DECODE_SPLIT_KV", "1") != "0"
 
 
+def attn_meta_once_enabled() -> bool:
+    """Rollout knob for decode replay-metadata sharing across layers (Phase 4).
+
+    Layers of one attention family (dense / MSA) bind the SAME shared scratch
+    storage with identical plans and identical runtime page_table/seqlens, so
+    their per-step replay metadata writes are byte-identical. With
+    ``B12X_ATTN_META_ONCE=1`` (default) only the family's first layer performs
+    the ~13-op metadata copy + runtime chunk update each decode step;
+    followers only re-bind tensor refs. ``=0`` restores per-layer updates.
+    """
+    return os.environ.get("B12X_ATTN_META_ONCE", "1") != "0"
+
+
 def msa_fused_indexer_enabled() -> bool:
     """Rollout knob for the one-pass fused MSA indexer (Phase 5).
 

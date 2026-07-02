@@ -417,9 +417,11 @@ class B12XPagedAttentionScratch:
         k_descale: torch.Tensor | None = None,
         v_descale: torch.Tensor | None = None,
         attention_sink_bias: torch.Tensor | None = None,
+        skip_replay_metadata_update: bool = False,
     ) -> "B12XPagedAttentionBinding":
         return build_paged_attention_binding(
             scratch=self,
+            skip_replay_metadata_update=skip_replay_metadata_update,
             q=q,
             k_cache=k_cache,
             v_cache=v_cache,
@@ -450,7 +452,15 @@ class B12XPagedAttentionScratch:
         force_split_kv: bool | None = None,
         window_left: int = -1,
         active_total_q: int | None = None,
+        skip_replay_metadata_update: bool = False,
     ) -> "B12XPagedAttentionScratch":
+        # Phase 4 meta-once: layers of one family (same shared scratch storage,
+        # identical plans/geometry, same runtime page_table/cache_seqlens)
+        # write byte-identical replay metadata into the SAME buffers. The
+        # family's OWNER layer performs the copy + runtime update each step;
+        # followers pass skip_replay_metadata_update=True and only re-bind
+        # runtime tensor refs. Only honored on the graph-replay fast paths --
+        # a full re-plan below always rebuilds its own metadata.
         with record_function(f"paged_scratch.prepare.{self.mode}"):
             if window_left < -1:
                 raise ValueError(
@@ -474,6 +484,9 @@ class B12XPagedAttentionScratch:
                         "graph-mode paged scratch is missing cached plan metadata"
                     )
                 self._bind_runtime_metadata(page_table, cache_seqlens, cu_seqlens_q)
+                if skip_replay_metadata_update:
+                    self._decode_graph_metadata_captured_in_graph = True
+                    return self
                 self._copy_cached_plan_metadata(self._plan_metadata_cache)
                 if (
                     self.mode == "decode"
@@ -509,6 +522,8 @@ class B12XPagedAttentionScratch:
                     raise RuntimeError(
                         "graph-mode paged scratch is missing cached plan metadata"
                     )
+                if skip_replay_metadata_update:
+                    return self
                 self._copy_cached_plan_metadata(self._plan_metadata_cache)
                 if not self._decode_graph_metadata_captured_in_graph:
                     self.update_decode_graph_replay_metadata_from_runtime_cache_seqlens()
@@ -532,6 +547,8 @@ class B12XPagedAttentionScratch:
                     raise RuntimeError(
                         "graph-mode paged scratch is missing cached plan metadata"
                     )
+                if skip_replay_metadata_update:
+                    return self
                 self._copy_cached_plan_metadata(self._plan_metadata_cache)
                 if not self._decode_graph_metadata_captured_in_graph:
                     self._update_msa_verify_graph_replay_metadata_from_runtime()
@@ -556,6 +573,8 @@ class B12XPagedAttentionScratch:
                     raise RuntimeError(
                         "graph-mode paged scratch is missing cached plan metadata"
                     )
+                if skip_replay_metadata_update:
+                    return self
                 self._copy_cached_plan_metadata(self._plan_metadata_cache)
                 if not self._decode_graph_metadata_captured_in_graph:
                     self._update_prefill_graph_replay_metadata_from_runtime()
@@ -1308,6 +1327,7 @@ def build_paged_attention_binding(
     k_descale: torch.Tensor | None = None,
     v_descale: torch.Tensor | None = None,
     attention_sink_bias: torch.Tensor | None = None,
+    skip_replay_metadata_update: bool = False,
 ) -> B12XPagedAttentionBinding:
     scratch._validate_static_shapes(q, k_cache, v_cache)
     _validate_output(output, scratch=scratch)
@@ -1334,6 +1354,7 @@ def build_paged_attention_binding(
             force_split_kv=force_split_kv,
             window_left=window_left,
             active_total_q=active_total_q,
+            skip_replay_metadata_update=skip_replay_metadata_update,
         )
     elif not scratch.prepared:
         raise RuntimeError("paged attention binding requires prepared scratch metadata")
@@ -2233,6 +2254,7 @@ class B12XPagedAttentionScratchPlan:
         v_descale: torch.Tensor | None = None,
         attention_sink_bias: torch.Tensor | None = None,
         q2k_indices: torch.Tensor | None = None,
+        skip_replay_metadata_update: bool = False,
     ) -> B12XPagedAttentionBinding:
         scratch_storage = scratch_tensor(
             scratch,
@@ -2276,6 +2298,7 @@ class B12XPagedAttentionScratchPlan:
             v_descale=v_descale,
             attention_sink_bias=attention_sink_bias,
             q2k_indices=q2k_indices,
+            skip_replay_metadata_update=skip_replay_metadata_update,
         )
         self._q2k_indices_data_ptr = scratch_views._q2k_indices_data_ptr
         return binding
