@@ -93,6 +93,7 @@ _USE_META_ONCE = _os.getenv("B12X_META_ONCE", "1") != "0"
 _IDX_SUPERTILE_K = max(int(_os.getenv("B12X_IDX_SUPERTILE_K", "32768")), 1)
 # plan_indexer_*_scratch + the caps live in the .scratch submodule (the package
 # __init__ only re-exports the unified plan_indexer_scratch).
+from b12x.attention.paged.tuning.policy import debug_paged_policy_enabled
 from b12x.attention.indexer.scratch import (
     B12XIndexerPagedScratchCaps,
     B12XIndexerContiguousScratchCaps,
@@ -766,8 +767,10 @@ class MiniMaxM3IndexerB12xImpl(MiniMaxM3IndexerImpl):
         # first to execute the indexer in a forward (graph-safe owner).
         self._meta_owner = not _META_OWNER_TAKEN[0]
         _META_OWNER_TAKEN[0] = True
-        # decode (paged) scratch + persistent metadata buffers, keyed by batch.
-        self._dec: dict[int, dict] = {}
+        # decode (paged) scratch + persistent metadata buffers, keyed by
+        # (q_rows, width128, kv_quant): the full plan key (width/quant changes
+        # must build a NEW plan, never reuse a stale batch-keyed one).
+        self._dec: dict[tuple, dict] = {}
         # Persistent prefill q2k buffer: the main MSA extend scratch records the
         # q2k data_ptr on first bind and requires it FIXED across calls
         # (graph-safe contract). Reused/rewritten in place every prefill.
@@ -860,7 +863,12 @@ class MiniMaxM3IndexerB12xImpl(MiniMaxM3IndexerImpl):
 
     # ---- decode (paged, graph-captured) ----
     def _decode_ctx(self, batch: int, width128: int, device) -> dict:
-        if batch not in self._dec:
+        key = (int(batch), int(width128), str(self._index_kv_quant))
+        if key not in self._dec:
+            if debug_paged_policy_enabled():
+                import sys
+                print(f"# b12x_decode_ctx site=indexer.decode key={key}",
+                      file=sys.stderr, flush=True)
             width64 = width128 * 2
             caps = B12XIndexerPagedScratchCaps(
                 device=device,
@@ -879,7 +887,7 @@ class MiniMaxM3IndexerB12xImpl(MiniMaxM3IndexerImpl):
                 (batch, width64, tuple(spec.shape), str(spec.dtype)), spec, device)
             # page64 + schedule now live in the shared per-forward metadata
             # (_fwd_meta); only the per-layer scratch + q2k output stay here.
-            self._dec[batch] = dict(
+            self._dec[key] = dict(
                 plan=plan,
                 scratch=scratch,
                 # Persistent (graph-safe) fused-select q2k output + the FIXED
@@ -889,7 +897,7 @@ class MiniMaxM3IndexerB12xImpl(MiniMaxM3IndexerImpl):
                                dtype=torch.int32, device=device),
                 select_block=_next_pow2(self._max_blocks),
             )
-        return self._dec[batch]
+        return self._dec[key]
 
     def _decode(self, index_query, d, nd) -> torch.Tensor:
         device = index_query.device

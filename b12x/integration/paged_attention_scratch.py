@@ -25,6 +25,11 @@ from b12x.attention.paged.planner import (
     infer_paged_mode,
     resolve_decode_graph_ctas_per_sm,
 )
+from b12x.attention.paged.tuning.policy import (
+    PagedDecodePolicy,
+    emit_resolved_policy,
+    normalize_kv_quant,
+)
 from b12x.integration.scratch import (
     B12XScratchBufferSpec,
     scratch_buffer_spec,
@@ -1559,12 +1564,64 @@ class B12XPagedAttentionScratchPlan:
     _prefill_graph_max_chunks_per_q_tile: int | None = None
     _prefill_graph_max_q_rows_per_req: int | None = None
     _q2k_indices_data_ptr: int | None = None
+    _resolved_policy: PagedDecodePolicy | None = None
 
     def scratch_specs(self) -> tuple[B12XScratchBufferSpec, ...]:
         return self._scratch_specs
 
     def shapes_and_dtypes(self) -> tuple[tuple[tuple[int, ...], torch.dtype], ...]:
         return tuple((spec.shape, spec.dtype) for spec in self._scratch_specs)
+
+    @property
+    def resolved_policy(self) -> PagedDecodePolicy | None:
+        """Descriptive policy recorded by the graph prepare_* methods."""
+        return self._resolved_policy
+
+    def _record_resolved_policy(
+        self,
+        *,
+        mode: str,
+        max_batch: int,
+        max_total_q: int,
+        max_page_table_width: int,
+        cache_page_capacity: int,
+        split_kv: bool,
+        chunk_pages: int | None,
+        max_chunks_per_request: int | None,
+        graph_ctas_per_sm: int | None,
+        metadata_strategy: str,
+        site: str,
+    ) -> None:
+        """Record (and optionally print) the resolved plan policy.
+
+        Purely descriptive: mirrors decisions the planner already made, so this
+        never changes behavior. B12X_DEBUG_PAGED_POLICY=1 prints one line.
+        """
+        policy = PagedDecodePolicy(
+            family="msa" if self.caps.msa_block_sparse else "dense",
+            mode=mode,
+            kv_quant=normalize_kv_quant(self.caps.kv_quant, self.caps.kv_dtype),
+            kv_dtype=str(self.caps.kv_dtype),
+            page_size=int(self.caps.page_size),
+            head_dim_qk=int(self.caps.head_dim_qk),
+            head_dim_vo=int(self.caps.head_dim_vo),
+            gqa_group_size=int(self.caps.num_q_heads) // max(int(self.caps.num_kv_heads), 1),
+            max_batch=int(max_batch),
+            max_total_q=int(max_total_q),
+            max_page_table_width=int(max_page_table_width),
+            cache_page_capacity=int(cache_page_capacity),
+            split_kv=bool(split_kv),
+            chunk_pages=None if chunk_pages is None else int(chunk_pages),
+            max_chunks_per_request=(
+                None if max_chunks_per_request is None else int(max_chunks_per_request)
+            ),
+            graph_ctas_per_sm=None if graph_ctas_per_sm is None else int(graph_ctas_per_sm),
+            metadata_strategy=metadata_strategy,
+            backend_variant="base",
+            use_cuda_graph=bool(self.caps.use_cuda_graph),
+        )
+        self._resolved_policy = policy
+        emit_resolved_policy(policy, site=site)
 
     @property
     def prepared(self) -> bool:
@@ -1763,6 +1820,19 @@ class B12XPagedAttentionScratchPlan:
             for idx in range(len(plan.o_indptr) - 1)
         )
         self._use_regular_decode_graph_replay = False
+        self._record_resolved_policy(
+            mode="verify",
+            max_batch=batch,
+            max_total_q=total_q_capacity,
+            max_page_table_width=max_page_table_width,
+            cache_page_capacity=max_cache_page_count,
+            split_kv=True,
+            chunk_pages=None if int(fixed_split_size) <= 0 else int(fixed_split_size),
+            max_chunks_per_request=self._decode_graph_max_chunks_per_req,
+            graph_ctas_per_sm=None,
+            metadata_strategy="captured-update",
+            site="paged_scratch.verify_graph",
+        )
         return self
 
     def prepare_prefill_graph_replay_state(
@@ -1852,6 +1922,19 @@ class B12XPagedAttentionScratchPlan:
         self._decode_graph_chunk_pages_lut = None
         self._decode_graph_max_chunks_per_req = None
         self._use_regular_decode_graph_replay = False
+        self._record_resolved_policy(
+            mode=self.caps.mode,
+            max_batch=batch,
+            max_total_q=total_q_capacity,
+            max_page_table_width=max_page_table_width,
+            cache_page_capacity=max_cache_page_count,
+            split_kv=True,
+            chunk_pages=None,
+            max_chunks_per_request=self._prefill_graph_max_chunks_per_q_tile,
+            graph_ctas_per_sm=None,
+            metadata_strategy="captured-update",
+            site="paged_scratch.prefill_graph",
+        )
         return self
 
     def _cache_prefill_graph_replay_shape_from_plan(self, plan: PagedPlan) -> None:
@@ -1985,6 +2068,19 @@ class B12XPagedAttentionScratchPlan:
                 for idx in range(batch)
             )
             self._use_regular_decode_graph_replay = False
+            self._record_resolved_policy(
+                mode="decode",
+                max_batch=batch,
+                max_total_q=total_q_capacity,
+                max_page_table_width=max_page_table_width,
+                cache_page_capacity=max_cache_page_count,
+                split_kv=True,
+                chunk_pages=None if int(fixed_split_size) <= 0 else int(fixed_split_size),
+                max_chunks_per_request=self._decode_graph_max_chunks_per_req,
+                graph_ctas_per_sm=None,
+                metadata_strategy="captured-update",
+                site="paged_scratch.decode_graph",
+            )
             return self
 
         from b12x.attention.paged.graph_replay import (
@@ -2083,6 +2179,21 @@ class B12XPagedAttentionScratchPlan:
         self._use_regular_decode_graph_replay = (
             int(plan.gqa_group_size) <= int(plan.cta_tile_q)
             and self._plan_has_regular_decode_graph_grid(plan)
+        )
+        self._record_resolved_policy(
+            mode="decode",
+            max_batch=batch,
+            max_total_q=total_q_capacity,
+            max_page_table_width=max_page_table_width,
+            cache_page_capacity=max_cache_page_count,
+            # dense decode graphs run UNSPLIT today (planner decode split-kv
+            # gate); the chunk-pages LUT slices work items, not KV splits.
+            split_kv=False,
+            chunk_pages=None,
+            max_chunks_per_request=int(max_chunks_per_req),
+            graph_ctas_per_sm=int(graph_ctas_per_sm),
+            metadata_strategy="captured-update",
+            site="paged_scratch.decode_graph",
         )
         return self
 

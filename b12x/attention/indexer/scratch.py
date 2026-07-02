@@ -13,6 +13,10 @@ from b12x.attention.indexer.api import (
     IndexerPagedDecodeMetadata,
 )
 from b12x.attention.indexer.msa_reference import MSA_BLOCK_TOKENS
+from b12x.attention.paged.tuning.policy import (
+    PagedDecodePolicy,
+    emit_resolved_policy,
+)
 from b12x.integration.scratch_layout import (
     SCRATCH_ALIGN_BYTES,
     align_up,
@@ -2014,6 +2018,12 @@ class B12XIndexerPagedScratchPlan:
     caps: B12XIndexerPagedScratchCaps
     layout: _B12XIndexerPagedScratchLayout
     _scratch_specs: tuple[B12XScratchBufferSpec, ...]
+    _resolved_policy: PagedDecodePolicy | None = None
+
+    @property
+    def resolved_policy(self) -> PagedDecodePolicy | None:
+        """Descriptive decode policy resolved at plan time (never behavioral)."""
+        return self._resolved_policy
 
     def scratch_specs(self) -> tuple[B12XScratchBufferSpec, ...]:
         return self._scratch_specs
@@ -2164,10 +2174,64 @@ class B12XIndexerContiguousScratchPlan:
             topk=self.caps.topk if topk is None else topk,
         )
 
+def _resolve_indexer_paged_policy(
+    caps: B12XIndexerPagedScratchCaps,
+) -> PagedDecodePolicy:
+    """Describe the backend the paged indexer will select for these caps.
+
+    Mirrors the kernel's own scheduled-path gating (single-row / multi-row
+    schedule kernels need a page-table width of at least _SCHEDULE_MIN_PAGES
+    page-64 rows; the nvfp4 index-K cache always takes the bf16-expand base
+    path today). Purely descriptive -- selection stays in the kernel.
+    """
+    backend_variant = "base"
+    if caps.score_mode == "msa" and caps.kv_quant == "none":
+        from b12x.attention.indexer.kernel import (
+            _should_use_schedule_multi_row_kernel,
+            _should_use_schedule_single_row_kernel,
+        )
+
+        if _should_use_schedule_single_row_kernel(
+            q_rows=caps.max_q_rows, max_pages=caps.max_page_table_width
+        ) or _should_use_schedule_multi_row_kernel(
+            q_rows=caps.max_q_rows, max_pages=caps.max_page_table_width
+        ):
+            backend_variant = "scheduled"
+    return PagedDecodePolicy(
+        family="indexer",
+        mode=caps.mode,
+        # score_mode="msa" stores packed fp8 index-K rows unless nvfp4 packing
+        # is selected; kv_dtype is the raw byte storage either way.
+        kv_quant=(
+            "nvfp4"
+            if caps.kv_quant == "nvfp4"
+            else ("fp8" if caps.score_mode == "msa" else "none")
+        ),
+        kv_dtype=str(caps.kv_dtype),
+        page_size=int(caps.page_size),
+        head_dim_qk=0,
+        head_dim_vo=0,
+        gqa_group_size=int(caps.num_q_heads) // max(int(caps.num_idx_heads), 1),
+        max_batch=int(caps.max_batch),
+        max_total_q=int(caps.max_q_rows),
+        max_page_table_width=int(caps.max_page_table_width),
+        cache_page_capacity=int(caps.max_page_table_width),
+        split_kv=False,
+        chunk_pages=None,
+        max_chunks_per_request=None,
+        graph_ctas_per_sm=None,
+        metadata_strategy="runtime-update",
+        backend_variant=backend_variant,
+        use_cuda_graph=None,
+    )
+
+
 def plan_indexer_paged_scratch(
     caps: B12XIndexerPagedScratchCaps,
 ) -> B12XIndexerPagedScratchPlan:
     layout = _indexer_paged_scratch_layout(caps)
+    policy = _resolve_indexer_paged_policy(caps)
+    emit_resolved_policy(policy, site="indexer_scratch.paged")
     return B12XIndexerPagedScratchPlan(
         caps=caps,
         layout=layout,
@@ -2178,6 +2242,7 @@ def plan_indexer_paged_scratch(
                 device=caps.device,
             ),
         ),
+        _resolved_policy=policy,
     )
 
 

@@ -43,6 +43,7 @@ from vllm.v1.attention.backend import (
 )
 from vllm.v1.attention.backends.utils import get_kv_cache_layout
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
+from b12x.attention.paged.tuning.policy import debug_paged_policy_enabled
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseMetadata,
     MiniMaxM3SparseMetadataBuilder,
@@ -258,7 +259,11 @@ class B12XAttentionImpl(AttentionImpl):
         self._max_seqs = max(int(cfg.scheduler_config.max_num_seqs), 1)
         _bs = int(cfg.cache_config.block_size)
         self._max_pt_width = (int(cfg.model_config.max_model_len) + _bs - 1) // _bs
-        self._dec: dict[int, tuple] = {}   # batch -> (plan, scratch, cu)
+        # (batch, width, ncb, qdt, kvdt) -> (plan, scratch, cu). The key
+        # carries EVERY input that pins the compiled plan/replay state, not
+        # just batch: a page-table width / cache-capacity / dtype change after
+        # first use must build a NEW plan, never reuse a stale one.
+        self._dec: dict[tuple, tuple] = {}
         self._vfy_meta: dict[tuple, dict] = {}  # (batch,q_len,width) -> verify metadata
         self._ext_plan = None              # fixed-capacity extend plan (one compile)
         self._kd: torch.Tensor | None = None
@@ -288,7 +293,14 @@ class B12XAttentionImpl(AttentionImpl):
 
     # ---- decode scratch/plan (graph-captured), per decode batch ----
     def _decode_ctx(self, batch, width, ncb, qdt, kvdt, device):
-        if batch not in self._dec:
+        # torch.dtype is hashable -- keep raw dtypes in the hot per-call key
+        # (str() would burn host time every layer every step).
+        key = (int(batch), int(width), int(ncb), qdt, kvdt)
+        if key not in self._dec:
+            if debug_paged_policy_enabled():
+                import sys
+                print(f"# b12x_decode_ctx site=dense.decode key={key}",
+                      file=sys.stderr, flush=True)
             caps = B12XPagedAttentionScratchCaps(
                 device=device, mode="decode", dtype=qdt, kv_dtype=kvdt,
                 num_q_heads=self.num_heads, num_kv_heads=self.num_kv_heads,
@@ -310,8 +322,8 @@ class B12XAttentionImpl(AttentionImpl):
             scratch = _shared_storage(
                 _DEC_STORE, (batch, width, str(qdt), str(kvdt)), plan, device)
             cu = torch.arange(batch + 1, dtype=torch.int32, device=device)
-            self._dec[batch] = (plan, scratch, cu)
-        return self._dec[batch]
+            self._dec[key] = (plan, scratch, cu)
+        return self._dec[key]
 
     def _decode(self, layer, q, out, k_cache, v_cache, d, ncb):
         device = q.device

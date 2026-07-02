@@ -28,6 +28,7 @@ from vllm.config import get_current_vllm_config
 from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseImpl,
 )
+from b12x.attention.paged.tuning.policy import debug_paged_policy_enabled
 from b12x.integration.attention import (
     B12XPagedAttentionScratchCaps,
     plan_paged_attention_scratch,
@@ -79,8 +80,12 @@ class MiniMaxM3SparseB12xImpl(MiniMaxM3SparseImpl):
         self._max_seqs = max(int(cfg.scheduler_config.max_num_seqs), 1)
         _bs = int(cfg.cache_config.block_size)
         self._max_pt_width = (int(cfg.model_config.max_model_len) + _bs - 1) // _bs
-        self._dec: dict[int, tuple] = {}      # batch -> (plan, scratch, cu)
-        self._vfy: dict = {}                  # (batch,q_len) -> (plan, scratch, cu) native verify
+        # (batch, width, ncb, qdt, kvdt) -> (plan, scratch, cu). Full plan key:
+        # width/capacity/dtype changes must build a NEW plan (batch-only keying
+        # would silently reuse a stale plan/replay state).
+        self._dec: dict[tuple, tuple] = {}
+        # (batch, q_len, width, ncb, qdt, kvdt) -> (plan, scratch, cu) native verify
+        self._vfy: dict[tuple, tuple] = {}
         # Native mode="verify" block-sparse spec verify (default). Set
         # B12X_MSA_NATIVE_VERIFY=0 at launch to fall back to the multi-row
         # decode path (no rebuild) if needed.
@@ -114,7 +119,14 @@ class MiniMaxM3SparseB12xImpl(MiniMaxM3SparseImpl):
 
     # ---- decode scratch/plan (graph-captured), per decode batch ----
     def _decode_ctx(self, batch, width, ncb, qdt, kvdt, device):
-        if batch not in self._dec:
+        # torch.dtype is hashable -- keep raw dtypes in the hot per-call key
+        # (str() would burn host time every layer every step).
+        key = (int(batch), int(width), int(ncb), qdt, kvdt)
+        if key not in self._dec:
+            if debug_paged_policy_enabled():
+                import sys
+                print(f"# b12x_decode_ctx site=msa.decode key={key}",
+                      file=sys.stderr, flush=True)
             caps = B12XPagedAttentionScratchCaps(
                 device=device, mode="decode", dtype=qdt, kv_dtype=kvdt,
                 num_q_heads=self.num_heads, num_kv_heads=self.num_kv_heads,
@@ -137,8 +149,8 @@ class MiniMaxM3SparseB12xImpl(MiniMaxM3SparseImpl):
             scratch = _shared_storage(
                 _DEC_STORE, (batch, width, str(qdt), str(kvdt)), plan, device)
             cu = torch.arange(batch + 1, dtype=torch.int32, device=device)
-            self._dec[batch] = (plan, scratch, cu)
-        return self._dec[batch]
+            self._dec[key] = (plan, scratch, cu)
+        return self._dec[key]
 
     def _decode(self, layer, q, out, k_cache, v_cache, d, q2k, ncb):
         device = q.device
@@ -217,8 +229,12 @@ class MiniMaxM3SparseB12xImpl(MiniMaxM3SparseImpl):
     # state has no decode chunk-LUT). Validated captured+mutated in
     # tools/nvfp4-kv/msa_verify_test.py.
     def _verify_ctx(self, batch, q_len, width, ncb, qdt, kvdt, device):
-        key = (int(batch), int(q_len))
+        key = (int(batch), int(q_len), int(width), int(ncb), qdt, kvdt)
         if key not in self._vfy:
+            if debug_paged_policy_enabled():
+                import sys
+                print(f"# b12x_decode_ctx site=msa.verify key={key}",
+                      file=sys.stderr, flush=True)
             nd = batch * q_len
             caps = B12XPagedAttentionScratchCaps(
                 device=device, mode="verify", dtype=qdt, kv_dtype=kvdt,

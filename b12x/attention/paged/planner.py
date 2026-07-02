@@ -1216,6 +1216,9 @@ def create_paged_plan(
     ):
         print(
             "# b12x_paged_policy"
+            f" family={'msa' if msa_block_sparse else 'dense'}"
+            f" kv_quant={kv_quant}"
+            f" mode={mode}"
             f" batch={batch}"
             f" pages={max(max(effective_kv_len_arr), 1)}"
             f" graph_ctas_per_sm={resolved_graph_ctas_per_sm}"
