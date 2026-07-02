@@ -682,11 +682,19 @@ def paged_attention_forward(
             kv_is_nvfp4,
         )
     else:
+        # The specialized decode-graph split kernels assume one KV tile per
+        # page-table entry (page_size=64 for this trait family; validated on
+        # mimo_v25 diffkv). page_size=128 (page_tiles_per_entry=2) dense split
+        # decode produces wrong partials on these variants -- route it through
+        # the generic split forward + merge instead (validated in
+        # tests/test_paged_dense_decode_split_kv.py).
+        specialized_decode_graph_ok = page_tiles_per_entry == 1
         single_request_decode_graph = (
             plan.mode == "decode"
             and plan.enable_cuda_graph
             and plan.split_kv
             and not bool(plan.msa_block_sparse)
+            and specialized_decode_graph_ok
             and plan.gqa_group_size <= plan.cta_tile_q
             and workspace._decode_graph_chunk_pages_lut is not None
             and plan.num_qo_tiles == 1
@@ -697,6 +705,7 @@ def paged_attention_forward(
             and plan.enable_cuda_graph
             and plan.split_kv
             and not bool(plan.msa_block_sparse)
+            and specialized_decode_graph_ok
             and plan.gqa_group_size <= plan.cta_tile_q
             and workspace._decode_graph_chunk_pages_lut is not None
             and plan.page_table_shape[0] > 1
@@ -1082,6 +1091,10 @@ def paged_attention_forward(
         merge_regular_decode_graph = (
             plan.mode == "decode"
             and plan.enable_cuda_graph
+            # pair the regular/direct-grid merge with the specialized forward
+            # variants only (page_tiles_per_entry == 1); the generic split
+            # forward is merged by the generic indptr-driven merge.
+            and page_tiles_per_entry == 1
             and plan.gqa_group_size <= plan.cta_tile_q
             and workspace._decode_graph_chunk_pages_lut is not None
             and workspace._use_regular_decode_graph_replay

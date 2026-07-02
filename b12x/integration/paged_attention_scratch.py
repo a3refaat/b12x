@@ -410,6 +410,7 @@ class B12XPagedAttentionScratch:
         cu_seqlens_q: torch.Tensor | None = None,
         fixed_split_size: int | None = None,
         disable_split_kv: bool = False,
+        force_split_kv: bool | None = None,
         window_left: int = -1,
         active_total_q: int | None = None,
         q2k_indices: torch.Tensor | None = None,
@@ -428,6 +429,7 @@ class B12XPagedAttentionScratch:
             cu_seqlens_q=cu_seqlens_q,
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
+            force_split_kv=force_split_kv,
             window_left=window_left,
             active_total_q=active_total_q,
             q2k_indices=q2k_indices,
@@ -445,6 +447,7 @@ class B12XPagedAttentionScratch:
         *,
         fixed_split_size: int | None = None,
         disable_split_kv: bool = False,
+        force_split_kv: bool | None = None,
         window_left: int = -1,
         active_total_q: int | None = None,
     ) -> "B12XPagedAttentionScratch":
@@ -601,6 +604,7 @@ class B12XPagedAttentionScratch:
                     -1 if fixed_split_size is None else int(fixed_split_size)
                 ),
                 disable_split_kv=disable_split_kv,
+                force_split_kv=force_split_kv,
                 window_left=int(window_left),
                 enable_cuda_graph=self.use_cuda_graph,
                 graph_chunk_policy=self.use_cuda_graph,
@@ -1297,6 +1301,7 @@ def build_paged_attention_binding(
     cu_seqlens_q: torch.Tensor | None = None,
     fixed_split_size: int | None = None,
     disable_split_kv: bool = False,
+    force_split_kv: bool | None = None,
     window_left: int = -1,
     active_total_q: int | None = None,
     q2k_indices: torch.Tensor | None = None,
@@ -1326,6 +1331,7 @@ def build_paged_attention_binding(
             metadata[2],
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
+            force_split_kv=force_split_kv,
             window_left=window_left,
             active_total_q=active_total_q,
         )
@@ -1975,6 +1981,7 @@ class B12XPagedAttentionScratchPlan:
         max_cache_page_count: int | None = None,
         fixed_split_size: int = -1,
         window_left: int = -1,
+        force_split_kv: bool = False,
     ) -> "B12XPagedAttentionScratchPlan":
         if not self.caps.use_cuda_graph:
             raise RuntimeError(
@@ -2127,6 +2134,13 @@ class B12XPagedAttentionScratchPlan:
             decode_chunk_pages_lut
         )
         capacity_cache_seqlen = int(worst_page_count) * self.caps.page_size
+        if force_split_kv:
+            # Split capacity plans must be built at the FULL page span: the
+            # summarize() worst case maximizes the CHUNK COUNT (smallest
+            # chunk_pages, e.g. 1 page), but the runtime LUT update can select
+            # chunk_pages up to LUT[max_pages] -- the static plan must cover
+            # the largest per-chunk extent, not the largest chunk count.
+            capacity_cache_seqlen = int(max_cache_page_count) * self.caps.page_size
         if window_left >= 0:
             capacity_cache_seqlen = int(max_cache_page_count) * self.caps.page_size - 1
         max_cache_seqlens = torch.full(
@@ -2149,6 +2163,10 @@ class B12XPagedAttentionScratchPlan:
             total_q_capacity=total_q_capacity,
             device=self.caps.device,
         )
+        # Dense decode: unsplit by default. With force_split_kv=True the
+        # capacity plan splits each request's KV across the chunk-LUT work
+        # items (partial rows + merge every step -- the same rails as MSA
+        # decode); the runtime LUT metadata update then re-chunks per step.
         plan = create_paged_plan(
             self._plan_q[:batch],
             self._plan_k_cache,
@@ -2159,8 +2177,8 @@ class B12XPagedAttentionScratchPlan:
             mode="decode",
             kv_quant=self.caps.kv_quant,
             fixed_split_size=-1,
-            disable_split_kv=True,
-            force_split_kv=False,
+            disable_split_kv=not force_split_kv,
+            force_split_kv=bool(force_split_kv),
             window_left=int(window_left),
             enable_cuda_graph=True,
             graph_chunk_policy=True,
@@ -2186,9 +2204,7 @@ class B12XPagedAttentionScratchPlan:
             max_total_q=total_q_capacity,
             max_page_table_width=max_page_table_width,
             cache_page_capacity=max_cache_page_count,
-            # dense decode graphs run UNSPLIT today (planner decode split-kv
-            # gate); the chunk-pages LUT slices work items, not KV splits.
-            split_kv=False,
+            split_kv=bool(force_split_kv),
             chunk_pages=None,
             max_chunks_per_request=int(max_chunks_per_req),
             graph_ctas_per_sm=int(graph_ctas_per_sm),
@@ -2210,6 +2226,7 @@ class B12XPagedAttentionScratchPlan:
         cu_seqlens_q: torch.Tensor,
         fixed_split_size: int | None = None,
         disable_split_kv: bool = False,
+        force_split_kv: bool | None = None,
         window_left: int = -1,
         active_total_q: int | None = None,
         k_descale: torch.Tensor | None = None,
@@ -2252,6 +2269,7 @@ class B12XPagedAttentionScratchPlan:
             cu_seqlens_q=cu_seqlens_q,
             fixed_split_size=fixed_split_size,
             disable_split_kv=disable_split_kv,
+            force_split_kv=force_split_kv,
             window_left=window_left,
             active_total_q=active_total_q,
             k_descale=k_descale,

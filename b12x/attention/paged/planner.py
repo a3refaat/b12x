@@ -889,7 +889,16 @@ def create_paged_plan(
     if force_split_kv is None:
         force_split_kv = mode == "verify" or (msa_block_sparse and mode == "decode")
     if mode == "decode" and force_split_kv and not msa_block_sparse:
-        raise ValueError("decode plans do not support split-kv")
+        # Dense decode split-kv (Phase 2): ride the same partial+merge rails
+        # as MSA decode / dense verify. The merge kernel specializes
+        # bf16/fp16/fp32 at head_dim 128 and 256 (paged/api.py merge_bdy
+        # selection); reject anything it cannot merge. Unsplit stays the
+        # default -- force_split_kv is never inferred True for dense decode.
+        if q.dtype not in (torch.float16, torch.bfloat16, torch.float32) or head_dim_vo not in (128, 256):
+            raise ValueError(
+                "dense decode split-kv requires a merge-supported output "
+                f"(dtype={q.dtype}, head_dim_vo={head_dim_vo})"
+            )
     if mode == "extend" and force_split_kv:
         raise ValueError("extend plans no longer support split-kv")
     if plan_budget is not None:
